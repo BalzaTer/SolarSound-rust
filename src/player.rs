@@ -21,14 +21,16 @@ pub enum PlaybackState {
 pub enum PlayerEvent {
     StateChanged(PlaybackState),
     Position(Duration),
+    Duration(Option<Duration>),
     Error(String),
 }
 
 enum PlayerCommand {
-    Play(PathBuf),
+    Play { path: PathBuf, position: Duration },
     Pause,
     Resume,
     Stop,
+    Seek(Duration),
     SetVolume(f32),
     Shutdown,
 }
@@ -40,19 +42,21 @@ pub struct PlayerController {
 }
 
 trait PlaybackBackend {
-    fn play_file(&mut self, path: &Path) -> AudioResult<()>;
+    fn play_file(&mut self, path: &Path, position: Duration) -> AudioResult<()>;
     fn pause(&self);
     fn resume(&self);
     fn stop(&mut self) -> AudioResult<()>;
     fn set_volume(&self, volume: f32);
     fn take_error(&self) -> Option<String>;
     fn position(&self) -> Option<Duration>;
+    fn duration(&self) -> Option<Duration>;
+    fn seek(&mut self, position: Duration) -> AudioResult<()>;
     fn is_finished(&self) -> bool;
 }
 
 impl PlaybackBackend for AudioEngine {
-    fn play_file(&mut self, path: &Path) -> AudioResult<()> {
-        AudioEngine::play_file(self, path)
+    fn play_file(&mut self, path: &Path, position: Duration) -> AudioResult<()> {
+        AudioEngine::play_file_at(self, path, position)
     }
 
     fn pause(&self) {
@@ -79,6 +83,14 @@ impl PlaybackBackend for AudioEngine {
         AudioEngine::position(self)
     }
 
+    fn duration(&self) -> Option<Duration> {
+        AudioEngine::duration(self)
+    }
+
+    fn seek(&mut self, position: Duration) -> AudioResult<()> {
+        AudioEngine::seek(self, position)
+    }
+
     fn is_finished(&self) -> bool {
         AudioEngine::is_finished(self)
     }
@@ -99,7 +111,11 @@ impl PlayerController {
     }
 
     pub fn play_file(&self, path: PathBuf) -> io::Result<()> {
-        self.send(PlayerCommand::Play(path))
+        self.play_file_at(path, Duration::ZERO)
+    }
+
+    pub fn play_file_at(&self, path: PathBuf, position: Duration) -> io::Result<()> {
+        self.send(PlayerCommand::Play { path, position })
     }
 
     pub fn pause(&self) -> io::Result<()> {
@@ -108,6 +124,10 @@ impl PlayerController {
 
     pub fn resume(&self) -> io::Result<()> {
         self.send(PlayerCommand::Resume)
+    }
+
+    pub fn seek(&self, position: Duration) -> io::Result<()> {
+        self.send(PlayerCommand::Seek(position))
     }
 
     pub fn stop(&self) -> io::Result<()> {
@@ -152,13 +172,16 @@ fn run_player<B: PlaybackBackend>(
 
     loop {
         match commands.recv_timeout(EVENT_POLL_INTERVAL) {
-            Ok(PlayerCommand::Play(path)) => {
+            Ok(PlayerCommand::Play { path, position }) => {
                 if !emit(&events, PlayerEvent::StateChanged(PlaybackState::Loading)) {
                     break;
                 }
-                match engine.play_file(&path) {
+                match engine.play_file(&path, position) {
                     Ok(()) => {
                         engine.set_volume(volume);
+                        if !emit(&events, PlayerEvent::Duration(engine.duration())) {
+                            break;
+                        }
                         state = PlaybackState::Playing;
                         if !emit(&events, PlayerEvent::StateChanged(state)) {
                             break;
@@ -218,9 +241,37 @@ fn run_player<B: PlaybackBackend>(
                     break;
                 }
             }
+            Ok(PlayerCommand::Seek(position))
+                if matches!(state, PlaybackState::Playing | PlaybackState::Paused) =>
+            {
+                match engine.seek(position) {
+                    Ok(()) => {
+                        engine.set_volume(volume);
+                        if !emit(&events, PlayerEvent::Duration(engine.duration()))
+                            || !emit(&events, PlayerEvent::Position(position))
+                        {
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let error_message = match engine.stop() {
+                            Ok(()) => format!("impossible de déplacer la lecture : {error}"),
+                            Err(stop_error) => format!(
+                                "impossible de déplacer la lecture : {error}; arrêt impossible : {stop_error}"
+                            ),
+                        };
+                        state = PlaybackState::Stopped;
+                        if !emit(&events, PlayerEvent::StateChanged(state))
+                            || !emit(&events, PlayerEvent::Error(error_message))
+                        {
+                            break;
+                        }
+                    }
+                }
+            }
             Ok(PlayerCommand::SetVolume(next_volume)) => {
                 volume = if next_volume.is_finite() {
-                    next_volume.clamp(0.0, 1.0)
+                    next_volume.clamp(0.0, 1.25)
                 } else {
                     0.0
                 };
@@ -232,7 +283,7 @@ fn run_player<B: PlaybackBackend>(
                 }
                 break;
             }
-            Ok(PlayerCommand::Pause | PlayerCommand::Resume) => {}
+            Ok(PlayerCommand::Pause | PlayerCommand::Resume | PlayerCommand::Seek(_)) => {}
             Err(RecvTimeoutError::Timeout) => {}
         }
 
@@ -283,13 +334,15 @@ mod tests {
 
     struct MockBackend {
         calls: Arc<Mutex<Vec<&'static str>>>,
+        play_positions: Arc<Mutex<Vec<Duration>>>,
         fail_to_play: bool,
         runtime_error: Option<String>,
     }
 
     impl PlaybackBackend for MockBackend {
-        fn play_file(&mut self, _path: &Path) -> AudioResult<()> {
+        fn play_file(&mut self, _path: &Path, position: Duration) -> AudioResult<()> {
             self.calls.lock().unwrap().push("play");
+            self.play_positions.lock().unwrap().push(position);
             if self.fail_to_play {
                 Err(io::Error::other("aucun périphérique de sortie audio").into())
             } else {
@@ -320,6 +373,15 @@ mod tests {
 
         fn position(&self) -> Option<Duration> {
             Some(Duration::from_secs(3))
+        }
+
+        fn duration(&self) -> Option<Duration> {
+            Some(Duration::from_secs(180))
+        }
+
+        fn seek(&mut self, _position: Duration) -> AudioResult<()> {
+            self.calls.lock().unwrap().push("seek");
+            Ok(())
         }
 
         fn is_finished(&self) -> bool {
@@ -363,8 +425,10 @@ mod tests {
     #[test]
     fn sends_transport_and_volume_commands_to_the_audio_backend() {
         let calls = Arc::new(Mutex::new(Vec::new()));
+        let play_positions = Arc::new(Mutex::new(Vec::new()));
         let backend = MockBackend {
             calls: Arc::clone(&calls),
+            play_positions: Arc::clone(&play_positions),
             fail_to_play: false,
             runtime_error: None,
         };
@@ -373,12 +437,41 @@ mod tests {
         let worker = thread::spawn(move || run_player(command_receiver, event_sender, backend));
 
         command_sender
-            .send(PlayerCommand::Play(PathBuf::from("track.wav")))
+            .send(PlayerCommand::Play {
+                path: PathBuf::from("track.wav"),
+                position: Duration::from_secs(8),
+            })
             .unwrap();
         assert_state(&event_receiver, PlaybackState::Loading);
+        assert_eq!(
+            receive_event(&event_receiver),
+            PlayerEvent::Duration(Some(Duration::from_secs(180)))
+        );
         assert_state(&event_receiver, PlaybackState::Playing);
         command_sender.send(PlayerCommand::Pause).unwrap();
         assert_state(&event_receiver, PlaybackState::Paused);
+        command_sender.send(PlayerCommand::Resume).unwrap();
+        assert_state(&event_receiver, PlaybackState::Playing);
+        command_sender
+            .send(PlayerCommand::Seek(Duration::from_secs(12)))
+            .unwrap();
+        receive_expected_event(
+            &event_receiver,
+            PlayerEvent::Duration(Some(Duration::from_secs(180))),
+        );
+        receive_expected_event(
+            &event_receiver,
+            PlayerEvent::Position(Duration::from_secs(12)),
+        );
+        command_sender.send(PlayerCommand::Pause).unwrap();
+        assert_state(&event_receiver, PlaybackState::Paused);
+        command_sender
+            .send(PlayerCommand::Seek(Duration::from_secs(15)))
+            .unwrap();
+        receive_expected_event(
+            &event_receiver,
+            PlayerEvent::Position(Duration::from_secs(15)),
+        );
         command_sender.send(PlayerCommand::Resume).unwrap();
         assert_state(&event_receiver, PlaybackState::Playing);
         command_sender.send(PlayerCommand::SetVolume(0.35)).unwrap();
@@ -391,8 +484,10 @@ mod tests {
         assert!(calls.contains(&"play"));
         assert!(calls.contains(&"pause"));
         assert!(calls.contains(&"resume"));
+        assert!(calls.contains(&"seek"));
         assert!(calls.contains(&"volume"));
         assert!(calls.contains(&"stop"));
+        assert_eq!(*play_positions.lock().unwrap(), [Duration::from_secs(8)]);
     }
 
     #[test]
@@ -400,6 +495,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let backend = MockBackend {
             calls,
+            play_positions: Arc::new(Mutex::new(Vec::new())),
             fail_to_play: true,
             runtime_error: None,
         };
@@ -408,7 +504,10 @@ mod tests {
         let worker = thread::spawn(move || run_player(command_receiver, event_sender, backend));
 
         command_sender
-            .send(PlayerCommand::Play(PathBuf::from("track.wav")))
+            .send(PlayerCommand::Play {
+                path: PathBuf::from("track.wav"),
+                position: Duration::ZERO,
+            })
             .unwrap();
         assert_state(&event_receiver, PlaybackState::Loading);
         assert_state(&event_receiver, PlaybackState::Stopped);
@@ -427,6 +526,7 @@ mod tests {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let backend = MockBackend {
             calls: Arc::clone(&calls),
+            play_positions: Arc::new(Mutex::new(Vec::new())),
             fail_to_play: false,
             runtime_error: Some("périphérique audio déconnecté".to_owned()),
         };
@@ -435,7 +535,10 @@ mod tests {
         let worker = thread::spawn(move || run_player(command_receiver, event_sender, backend));
 
         command_sender
-            .send(PlayerCommand::Play(PathBuf::from("track.wav")))
+            .send(PlayerCommand::Play {
+                path: PathBuf::from("track.wav"),
+                position: Duration::ZERO,
+            })
             .unwrap();
         assert_state(&event_receiver, PlaybackState::Loading);
         assert_state(&event_receiver, PlaybackState::Playing);
@@ -469,5 +572,19 @@ mod tests {
         events
             .recv_timeout(Duration::from_secs(2))
             .expect("l’événement du lecteur doit être reçu")
+    }
+
+    fn receive_expected_event(events: &Receiver<PlayerEvent>, expected: PlayerEvent) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            match events.recv_timeout(Duration::from_millis(100)) {
+                Ok(event) if event == expected => return,
+                Ok(_) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    panic!("le thread du lecteur s’est arrêté avant l’événement attendu")
+                }
+            }
+        }
+        panic!("événement attendu non reçu : {expected:?}");
     }
 }

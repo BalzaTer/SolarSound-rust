@@ -1,4 +1,5 @@
 use std::env;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -58,17 +59,49 @@ pub fn migrate_legacy_file(legacy_dir: &Path, data_dir: &Path, filename: &str) -
     }
 
     let destination = data_dir.join(filename);
-    if destination.exists() {
-        return Ok(false);
+    let mut source_file = File::open(source)?;
+    let mut destination_file = match OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&destination)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    let copy_result =
+        io::copy(&mut source_file, &mut destination_file).and_then(|_| destination_file.sync_all());
+    drop(destination_file);
+    if let Err(error) = copy_result {
+        return match std::fs::remove_file(&destination) {
+            Ok(()) => Err(error),
+            Err(cleanup_error) if cleanup_error.kind() == io::ErrorKind::NotFound => Err(error),
+            Err(cleanup_error) => Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "{error}; impossible de supprimer la migration incomplète : {cleanup_error}"
+                ),
+            )),
+        };
     }
-
-    std::fs::copy(source, destination)?;
     Ok(true)
+}
+
+pub fn legacy_python_data_dir(executable: &Path) -> Option<PathBuf> {
+    const LEGACY_FILES: [&str; 2] = ["solarsound_session.json", "solarsound_playlists.json"];
+
+    executable.ancestors().skip(1).find_map(|ancestor| {
+        let candidate = ancestor.join(APP_NAME);
+        LEGACY_FILES
+            .iter()
+            .any(|filename| candidate.join(filename).is_file())
+            .then_some(candidate)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{data_dir_under, migrate_legacy_file};
+    use super::{data_dir_under, legacy_python_data_dir, migrate_legacy_file};
     use std::path::{Path, PathBuf};
     use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -117,5 +150,22 @@ mod tests {
             std::fs::read_to_string(app_data.join("solarsound_session.json")).unwrap(),
             "new"
         );
+    }
+
+    #[test]
+    fn finds_legacy_python_data_next_to_the_rust_application() {
+        let temp = TestDirectory::new();
+        let rust_dir = temp
+            .path()
+            .join("SolarSound-rust")
+            .join("target")
+            .join("debug");
+        std::fs::create_dir_all(&rust_dir).unwrap();
+        let executable = rust_dir.join("solarsound.exe");
+        let legacy_dir = temp.path().join("SolarSound");
+        std::fs::create_dir_all(&legacy_dir).unwrap();
+        std::fs::write(legacy_dir.join("solarsound_session.json"), "{}").unwrap();
+
+        assert_eq!(legacy_python_data_dir(&executable), Some(legacy_dir));
     }
 }

@@ -14,14 +14,16 @@ use rtrb::{Consumer, Producer, RingBuffer};
 use symphonia::core::audio::SampleBuffer;
 use symphonia::core::codecs::{Decoder, DecoderOptions};
 use symphonia::core::errors::Error as DecodeError;
-use symphonia::core::formats::{FormatOptions, FormatReader};
+use symphonia::core::formats::{FormatOptions, FormatReader, SeekMode, SeekTo};
 use symphonia::core::io::{MediaSource, MediaSourceStream};
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
+use symphonia::core::units::{Time, TimeBase};
 
 pub type AudioResult<T> = Result<T, Box<dyn Error + Send + Sync>>;
 
 const AUDIO_BUFFER_FRAMES: usize = 16_384;
+const MAX_MASTER_VOLUME: f32 = 1.25;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(usize)]
@@ -505,13 +507,13 @@ struct PlaybackState {
 }
 
 impl PlaybackState {
-    fn new() -> Self {
+    fn new(initial_frame: usize, paused: bool) -> Self {
         Self {
-            paused: AtomicBool::new(false),
+            paused: AtomicBool::new(paused),
             ended: AtomicBool::new(false),
             decoder_finished: AtomicBool::new(false),
             volume_bits: AtomicU32::new(1.0_f32.to_bits()),
-            frame_position: AtomicUsize::new(0),
+            frame_position: AtomicUsize::new(initial_frame),
         }
     }
 }
@@ -520,11 +522,17 @@ pub struct AudioEngine {
     stream: Option<cpal::Stream>,
     playback: Option<Arc<PlaybackState>>,
     sample_rate: Option<u32>,
+    duration: Option<Duration>,
+    current_path: Option<std::path::PathBuf>,
     errors: Option<Receiver<String>>,
     stop_decoder: Option<Arc<AtomicBool>>,
     decoder_thread: Option<JoinHandle<()>>,
     spatial_config: Arc<RwLock<SpatialConfig>>,
     equalizer_config: Arc<RwLock<EqualizerConfig>>,
+}
+
+fn position_to_output_frame(position: Duration, sample_rate: u32) -> usize {
+    (position.as_secs_f64() * f64::from(sample_rate)).floor() as usize
 }
 
 impl Default for AudioEngine {
@@ -539,6 +547,8 @@ impl AudioEngine {
             stream: None,
             playback: None,
             sample_rate: None,
+            duration: None,
+            current_path: None,
             errors: None,
             stop_decoder: None,
             decoder_thread: None,
@@ -548,7 +558,20 @@ impl AudioEngine {
     }
 
     pub fn play_file(&mut self, path: &Path) -> AudioResult<()> {
-        let decoder = prepare_audio_file(path)?;
+        self.play_file_at(path, Duration::ZERO)
+    }
+
+    pub fn play_file_at(&mut self, path: &Path, position: Duration) -> AudioResult<()> {
+        self.play_file_from(path, position, false)
+    }
+
+    fn play_file_from(
+        &mut self,
+        path: &Path,
+        position: Duration,
+        initially_paused: bool,
+    ) -> AudioResult<()> {
+        let mut decoder = prepare_audio_file(path)?;
         if !matches!(decoder.channels, 1 | 2 | 6) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -560,6 +583,13 @@ impl AudioEngine {
             .into());
         }
 
+        let position = decoder.duration.map_or(position, |duration| {
+            position.min(duration.saturating_sub(Duration::from_nanos(1)))
+        });
+        if !position.is_zero() {
+            seek_prepared_decoder(&mut decoder, position)?;
+        }
+        let duration = decoder.duration;
         self.stop()?;
 
         let host = cpal::default_host();
@@ -580,7 +610,8 @@ impl AudioEngine {
         }
 
         let (producer, consumer) = RingBuffer::new(AUDIO_BUFFER_FRAMES);
-        let playback = Arc::new(PlaybackState::new());
+        let initial_frame = position_to_output_frame(position, config.sample_rate);
+        let playback = Arc::new(PlaybackState::new(initial_frame, initially_paused));
         let stop_decoder = Arc::new(AtomicBool::new(false));
         let (error_sender, error_receiver) = mpsc::channel();
         let stream = build_stream_for_format(
@@ -624,10 +655,23 @@ impl AudioEngine {
         self.stream = Some(stream);
         self.playback = Some(playback);
         self.sample_rate = Some(config.sample_rate);
+        self.duration = duration;
+        self.current_path = Some(path.to_path_buf());
         self.errors = Some(error_receiver);
         self.stop_decoder = Some(stop_decoder);
         self.decoder_thread = Some(worker);
         Ok(())
+    }
+
+    pub fn seek(&mut self, position: Duration) -> AudioResult<()> {
+        let path = self.current_path.clone().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "aucune piste active à déplacer")
+        })?;
+        let initially_paused = self
+            .playback
+            .as_ref()
+            .is_some_and(|playback| playback.paused.load(Ordering::Relaxed));
+        self.play_file_from(&path, position, initially_paused)
     }
 
     pub fn pause(&self) {
@@ -655,6 +699,8 @@ impl AudioEngine {
             .is_some_and(|worker| worker.join().is_err());
         self.playback = None;
         self.sample_rate = None;
+        self.duration = None;
+        self.current_path = None;
         self.errors = None;
         if worker_failed {
             Err(io::Error::other("le thread de décodage audio a échoué").into())
@@ -666,7 +712,7 @@ impl AudioEngine {
     pub fn set_volume(&self, volume: f32) {
         if let Some(playback) = &self.playback {
             let volume = if volume.is_finite() {
-                volume.clamp(0.0, 1.0)
+                volume.clamp(0.0, MAX_MASTER_VOLUME)
             } else {
                 0.0
             };
@@ -714,6 +760,10 @@ impl AudioEngine {
         Some(Duration::from_secs_f64(
             playback.frame_position.load(Ordering::Relaxed) as f64 / f64::from(sample_rate),
         ))
+    }
+
+    pub fn duration(&self) -> Option<Duration> {
+        self.duration
     }
 
     pub fn is_finished(&self) -> bool {
@@ -784,6 +834,9 @@ struct PreparedDecoder {
     track_id: u32,
     sample_rate: u32,
     channels: u16,
+    duration: Option<Duration>,
+    time_base: TimeBase,
+    seek_target_ts: Option<u64>,
 }
 
 fn prepare_audio_source(source: Box<dyn MediaSource>, hint: &Hint) -> AudioResult<PreparedDecoder> {
@@ -821,13 +874,37 @@ fn prepare_audio_source(source: Box<dyn MediaSource>, hint: &Hint) -> AudioResul
 
     let decoder =
         symphonia::default::get_codecs().make(&track.codec_params, &DecoderOptions::default())?;
+    let time_base = track
+        .codec_params
+        .time_base
+        .unwrap_or_else(|| TimeBase::new(1, sample_rate));
+    let duration = track
+        .codec_params
+        .n_frames
+        .map(|frames| Duration::from_secs_f64(frames as f64 / f64::from(sample_rate)));
     Ok(PreparedDecoder {
         format,
         decoder,
         track_id,
         sample_rate,
         channels,
+        duration,
+        time_base,
+        seek_target_ts: None,
     })
+}
+
+fn seek_prepared_decoder(prepared: &mut PreparedDecoder, position: Duration) -> AudioResult<()> {
+    let seeked = prepared.format.seek(
+        SeekMode::Accurate,
+        SeekTo::Time {
+            time: Time::from(position),
+            track_id: Some(prepared.track_id),
+        },
+    )?;
+    prepared.decoder.reset();
+    prepared.seek_target_ts = Some(seeked.required_ts);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -891,6 +968,9 @@ fn decode_to_ring(
     let mut spatial_processor = SpatialProcessor::new(prepared.sample_rate);
     let mut equalizer_processor = EqualizerProcessor::new(prepared.sample_rate);
     let mut decoded_samples = false;
+    let mut seek_target_ts = prepared.seek_target_ts;
+    let time_base = prepared.time_base;
+    let source_rate = prepared.sample_rate;
     loop {
         if stop.load(Ordering::Acquire) {
             return Ok(());
@@ -931,6 +1011,19 @@ fn decode_to_ring(
                 sample_buffer.copy_interleaved_ref(audio_buffer);
                 let samples = sample_buffer.samples();
                 let channels = usize::from(prepared.channels);
+                let skip_frames = if let Some(target_ts) = seek_target_ts {
+                    if packet.dur() > 0 && target_ts >= packet.ts().saturating_add(packet.dur()) {
+                        continue;
+                    }
+                    seek_target_ts = None;
+                    timestamp_delta_to_frames(
+                        target_ts.saturating_sub(packet.ts()),
+                        time_base,
+                        source_rate,
+                    )
+                } else {
+                    0
+                };
                 let mut frames = Vec::with_capacity(samples.len() / channels);
                 let config = spatial_config
                     .read()
@@ -941,7 +1034,7 @@ fn decode_to_ring(
                     .map_err(|_| io::Error::other("configuration de l’égaliseur empoisonnée"))?
                     .clone();
                 equalizer_processor.update_config(&eq_config);
-                for input in samples.chunks_exact(channels) {
+                for input in samples.chunks_exact(channels).skip(skip_frames) {
                     if channels == 6 {
                         frames.push(spatial_processor.process(input, &config));
                     } else {
@@ -961,6 +1054,12 @@ fn decode_to_ring(
             Err(error) => return Err(Box::new(error)),
         }
     }
+}
+
+fn timestamp_delta_to_frames(delta: u64, time_base: TimeBase, sample_rate: u32) -> usize {
+    let time = time_base.calc_time(delta);
+    let frames = (time.seconds as f64 + time.frac) * f64::from(sample_rate);
+    frames.floor().min(usize::MAX as f64) as usize
 }
 
 struct StreamingResampler {
@@ -1075,7 +1174,7 @@ pub fn map_frame_to_output(input: &[f32], output: &mut [f32], volume: f32) {
         return;
     }
     let volume = if volume.is_finite() {
-        volume.clamp(0.0, 1.0)
+        volume.clamp(0.0, MAX_MASTER_VOLUME)
     } else {
         0.0
     };
@@ -1133,7 +1232,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let output_channels = usize::from(config.channels);
-    let mut cursor = 0;
+    let mut cursor = playback.frame_position.load(Ordering::Relaxed);
     device.build_output_stream(
         config,
         move |output: &mut [T], _| {
@@ -1211,19 +1310,41 @@ fn build_stream_for_format(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_audio_source, decode_to_ring, map_frame_to_output, prepare_audio_source, push_frame,
-        to_surround_frame, EqualizerConfig, EqualizerMode, EqualizerProcessor, SpatialConfig,
-        SpatialProcessor, StreamingResampler, SurroundChannel,
+        decode_audio_source, decode_to_ring, map_frame_to_output, position_to_output_frame,
+        prepare_audio_source, push_frame, seek_prepared_decoder, to_surround_frame,
+        EqualizerConfig, EqualizerMode, EqualizerProcessor, SpatialConfig, SpatialProcessor,
+        StreamingResampler, SurroundChannel,
     };
     use rtrb::RingBuffer;
     use std::io::Cursor;
     use std::sync::atomic::AtomicBool;
     use std::sync::RwLock;
+    use std::time::Duration;
     use symphonia::core::probe::Hint;
+
+    #[test]
+    fn resumed_position_does_not_round_past_the_last_output_frame() {
+        let last_frame_position = Duration::from_secs(2) - Duration::from_nanos(1);
+
+        assert_eq!(
+            position_to_output_frame(Duration::from_secs(1), 44_100),
+            44_100
+        );
+        assert_eq!(
+            position_to_output_frame(last_frame_position, 44_100),
+            88_199
+        );
+    }
 
     #[test]
     fn decodes_stereo_pcm_wave_samples() {
         let wav = stereo_wave(&[16_384, -16_384, 8_192, -8_192], 44_100);
+        let prepared =
+            prepare_audio_source(Box::new(Cursor::new(wav.clone())), &Hint::new()).unwrap();
+        assert_eq!(
+            prepared.duration,
+            Some(Duration::from_secs_f64(2.0 / 44_100.0))
+        );
         let decoded = decode_audio_source(Box::new(Cursor::new(wav)), &Hint::new()).unwrap();
 
         assert_eq!(decoded.sample_rate, 44_100);
@@ -1260,6 +1381,31 @@ mod tests {
     }
 
     #[test]
+    fn seeks_to_the_requested_sample_without_emitting_earlier_audio() {
+        let target_frame = 44_100;
+        let mut samples = vec![0; (target_frame + 2) * 2];
+        samples[target_frame * 2] = 16_384;
+        samples[target_frame * 2 + 1] = -16_384;
+        let wav = stereo_wave(&samples, 44_100);
+        let mut prepared = prepare_audio_source(Box::new(Cursor::new(wav)), &Hint::new()).unwrap();
+        seek_prepared_decoder(&mut prepared, Duration::from_secs(1)).unwrap();
+        let (producer, mut consumer) = RingBuffer::new(target_frame + 4);
+        decode_to_ring(
+            prepared,
+            44_100,
+            producer,
+            &AtomicBool::new(false),
+            &RwLock::new(SpatialConfig::default()),
+            &RwLock::new(EqualizerConfig::default()),
+        )
+        .unwrap();
+
+        let first = consumer.pop().unwrap();
+        assert!((first[SurroundChannel::FrontLeft as usize] - 0.5).abs() < 0.001);
+        assert!((first[SurroundChannel::FrontRight as usize] + 0.5).abs() < 0.001);
+    }
+
+    #[test]
     fn maps_stereo_to_front_channels_in_six_channel_order() {
         let mut output = [1.0; 6];
         map_frame_to_output(&[0.5, -0.25], &mut output, 0.5);
@@ -1270,6 +1416,14 @@ mod tests {
         assert_eq!(output[SurroundChannel::Lfe as usize], 0.0);
         assert_eq!(output[SurroundChannel::SurroundLeft as usize], 0.0);
         assert_eq!(output[SurroundChannel::SurroundRight as usize], 0.0);
+    }
+
+    #[test]
+    fn applies_python_volume_boost_above_unity_gain() {
+        let mut output = [0.0; 2];
+        map_frame_to_output(&[0.5, 0.25], &mut output, 1.25);
+
+        assert_eq!(output, [0.625, 0.3125]);
     }
 
     #[test]
