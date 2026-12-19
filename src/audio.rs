@@ -518,6 +518,68 @@ impl PlaybackState {
     }
 }
 
+/// Copie légère de ce que le moteur joue, pour l'animation solaire.
+///
+/// Le callback audio est « temps réel » : il ne doit jamais attendre un verrou.
+/// On y écrit donc dans un anneau d'échantillons atomiques (un seul écrivain :
+/// le callback ; un lecteur : l'interface). Si le lecteur lit pendant une
+/// écriture, il peut voir un échantillon de 20 ms de trop ou de moins — sans
+/// conséquence pour un affichage, et sans aucun verrou côté audio.
+pub struct VisualTap {
+    samples: Box<[AtomicU32]>,
+    /// Nombre total d'échantillons écrits depuis le dernier `reset`.
+    written: AtomicUsize,
+    sample_rate: AtomicU32,
+}
+
+impl VisualTap {
+    /// Puissance de 2 (≥ taille de la FFT) : l'indice se calcule avec un masque.
+    const CAPACITY: usize = 8192;
+
+    pub fn new() -> Self {
+        Self {
+            samples: (0..Self::CAPACITY).map(|_| AtomicU32::new(0)).collect(),
+            written: AtomicUsize::new(0),
+            sample_rate: AtomicU32::new(0),
+        }
+    }
+
+    /// Appelé depuis le callback audio, une fois par image jouée.
+    fn push(&self, sample: f32) {
+        let index = self.written.load(Ordering::Relaxed);
+        self.samples[index & (Self::CAPACITY - 1)].store(sample.to_bits(), Ordering::Relaxed);
+        self.written.store(index.wrapping_add(1), Ordering::Release);
+    }
+
+    fn reset(&self, sample_rate: u32) {
+        self.sample_rate.store(sample_rate, Ordering::Relaxed);
+        self.written.store(0, Ordering::Release);
+    }
+
+    /// Recopie les `out.len()` derniers échantillons (du plus ancien au plus
+    /// récent) et rend la fréquence d'échantillonnage ; `None` s'il n'y en a
+    /// pas encore assez (début de lecture, arrêt).
+    pub fn latest(&self, out: &mut [f32]) -> Option<u32> {
+        let written = self.written.load(Ordering::Acquire);
+        if written < out.len() {
+            return None;
+        }
+        let first = written - out.len();
+        for (offset, slot) in out.iter_mut().enumerate() {
+            let bits =
+                self.samples[(first + offset) & (Self::CAPACITY - 1)].load(Ordering::Relaxed);
+            *slot = f32::from_bits(bits);
+        }
+        Some(self.sample_rate.load(Ordering::Relaxed))
+    }
+}
+
+impl Default for VisualTap {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub struct AudioEngine {
     stream: Option<cpal::Stream>,
     playback: Option<Arc<PlaybackState>>,
@@ -529,6 +591,7 @@ pub struct AudioEngine {
     decoder_thread: Option<JoinHandle<()>>,
     spatial_config: Arc<RwLock<SpatialConfig>>,
     equalizer_config: Arc<RwLock<EqualizerConfig>>,
+    visual_tap: Arc<VisualTap>,
 }
 
 fn position_to_output_frame(position: Duration, sample_rate: u32) -> usize {
@@ -543,6 +606,11 @@ impl Default for AudioEngine {
 
 impl AudioEngine {
     pub fn new() -> Self {
+        Self::with_visual_tap(Arc::new(VisualTap::new()))
+    }
+
+    /// Le propriétaire du moteur garde un `Arc` sur le même tampon pour le lire.
+    pub fn with_visual_tap(visual_tap: Arc<VisualTap>) -> Self {
         Self {
             stream: None,
             playback: None,
@@ -554,6 +622,7 @@ impl AudioEngine {
             decoder_thread: None,
             spatial_config: Arc::new(RwLock::new(SpatialConfig::default())),
             equalizer_config: Arc::new(RwLock::new(EqualizerConfig::default())),
+            visual_tap,
         }
     }
 
@@ -609,6 +678,7 @@ impl AudioEngine {
             .into());
         }
 
+        self.visual_tap.reset(config.sample_rate);
         let (producer, consumer) = RingBuffer::new(AUDIO_BUFFER_FRAMES);
         let initial_frame = position_to_output_frame(position, config.sample_rate);
         let playback = Arc::new(PlaybackState::new(initial_frame, initially_paused));
@@ -620,6 +690,7 @@ impl AudioEngine {
             sample_format,
             consumer,
             Arc::clone(&playback),
+            Arc::clone(&self.visual_tap),
             error_sender.clone(),
         )?;
         let worker_playback = Arc::clone(&playback);
@@ -693,6 +764,7 @@ impl AudioEngine {
             stop_decoder.store(true, Ordering::Release);
         }
         self.stream = None;
+        self.visual_tap.reset(0);
         let worker_failed = self
             .decoder_thread
             .take()
@@ -1226,6 +1298,7 @@ fn build_stream<T>(
     config: &cpal::StreamConfig,
     mut consumer: Consumer<[f32; 6]>,
     playback: Arc<PlaybackState>,
+    visual_tap: Arc<VisualTap>,
     error_sender: Sender<String>,
 ) -> Result<cpal::Stream, cpal::BuildStreamError>
 where
@@ -1245,6 +1318,10 @@ where
                 }
                 match consumer.pop() {
                     Ok(input_frame) => {
+                        // Mélange mono avant volume, comme la version Python.
+                        let left = input_frame[SurroundChannel::FrontLeft as usize];
+                        let right = input_frame[SurroundChannel::FrontRight as usize];
+                        visual_tap.push((left + right) * 0.5);
                         let mut mapped = [0.0; 8];
                         let mapped_len = frame.len().min(mapped.len());
                         map_frame_to_output(&input_frame, &mut mapped[..mapped_len], volume);
@@ -1275,11 +1352,19 @@ fn build_stream_for_format(
     sample_format: SampleFormat,
     consumer: Consumer<[f32; 6]>,
     playback: Arc<PlaybackState>,
+    visual_tap: Arc<VisualTap>,
     error_sender: Sender<String>,
 ) -> AudioResult<cpal::Stream> {
     macro_rules! build {
         ($sample_type:ty) => {
-            build_stream::<$sample_type>(device, config, consumer, playback, error_sender)?
+            build_stream::<$sample_type>(
+                device,
+                config,
+                consumer,
+                playback,
+                visual_tap,
+                error_sender,
+            )?
         };
     }
 

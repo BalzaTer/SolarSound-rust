@@ -1,10 +1,11 @@
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
+use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::audio::{AudioEngine, AudioResult};
+use crate::audio::{AudioEngine, AudioResult, VisualTap};
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -39,6 +40,7 @@ pub struct PlayerController {
     commands: Sender<PlayerCommand>,
     events: Receiver<PlayerEvent>,
     worker: Option<JoinHandle<()>>,
+    visual_tap: Arc<VisualTap>,
 }
 
 trait PlaybackBackend {
@@ -100,13 +102,16 @@ impl PlayerController {
     pub fn new() -> io::Result<Self> {
         let (command_sender, command_receiver) = mpsc::channel();
         let (event_sender, event_receiver) = mpsc::channel();
+        let visual_tap = Arc::new(VisualTap::new());
+        let engine = AudioEngine::with_visual_tap(Arc::clone(&visual_tap));
         let worker = thread::Builder::new()
             .name("solarsound-player".to_owned())
-            .spawn(move || run_player(command_receiver, event_sender, AudioEngine::new()))?;
+            .spawn(move || run_player(command_receiver, event_sender, engine))?;
         Ok(Self {
             commands: command_sender,
             events: event_receiver,
             worker: Some(worker),
+            visual_tap,
         })
     }
 
@@ -136,6 +141,11 @@ impl PlayerController {
 
     pub fn set_volume(&self, volume: f32) -> io::Result<()> {
         self.send(PlayerCommand::SetVolume(volume))
+    }
+
+    /// Derniers échantillons joués, pour l'animation solaire.
+    pub fn visual_tap(&self) -> &VisualTap {
+        &self.visual_tap
     }
 
     pub fn try_recv_event(&self) -> Result<PlayerEvent, TryRecvError> {
