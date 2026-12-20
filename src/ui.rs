@@ -10,7 +10,11 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
+use solarsound::audio::{analyze_timeline_levels, TimelineAnalysis};
+use solarsound::cd;
+use solarsound::cd_metadata::{fetch_cover_art, fetch_release_by_toc, CdRelease};
 use solarsound::domain::{CustomPlaylist, PlaylistFolder, PlaylistLibrary, SessionState, Track};
+use solarsound::metadata::CoverArtThumbnail;
 use solarsound::metadata::{decode_cover_art_thumbnail, read_audio_metadata, AudioMetadata};
 use solarsound::paths;
 use solarsound::persistence::{save_playlists, AppPersistence, LoadedAppState};
@@ -77,6 +81,32 @@ const TABS: [(&str, &str, &[u8]); 8] = [
     ),
 ];
 const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "aiff", "aif", "flac", "mp3", "ogg"];
+/// Nombre de segments d'intensité calculés par piste (comme la version Python).
+const TIMELINE_LEVEL_COUNT: usize = 240;
+/// Nombre maximal de pistes dont l'analyse est gardée en mémoire.
+const TIMELINE_CACHE_LIMIT: usize = 64;
+
+/// Analyse d'intensité en cours pour la piste jouée.
+struct TimelineJob {
+    path: PathBuf,
+    cancel: Arc<AtomicBool>,
+    receiver: Receiver<TimelineEvent>,
+}
+
+/// Résultat de la recherche en ligne des métadonnées d'un CD.
+struct CdMetadataEvent {
+    drive: char,
+    first_track: u8,
+    release: Option<CdRelease>,
+    cover: Option<CoverArtThumbnail>,
+}
+
+/// Message envoyé par le thread d'analyse d'intensité.
+enum TimelineEvent {
+    /// Niveaux déjà calculés (les segments pas encore atteints valent 0).
+    Partial(Vec<f32>),
+    Done(Result<TimelineAnalysis, String>),
+}
 const VIDEO_EXTENSIONS: [&str; 12] = [
     "mp4", "mkv", "avi", "mov", "wmv", "m4v", "flv", "webm", "ts", "m2ts", "mpg", "mpeg",
 ];
@@ -369,6 +399,9 @@ fn is_favorite_path(library: &PlaylistLibrary, path: &str) -> io::Result<bool> {
 }
 
 fn classify_media_file(path: &Path) -> MediaKind {
+    if cd::is_cd_path(path) {
+        return MediaKind::Audio;
+    }
     let Some(extension) = path
         .extension()
         .and_then(|extension| extension.to_str())
@@ -455,6 +488,16 @@ fn playlist_availability_details(availability: &PlaylistPathAvailability) -> Str
     } else {
         format!(" ({})", details.join(", "))
     }
+}
+
+/// Nom court d'une piste de la file : nom du fichier, ou « Piste 03 (D:) » pour un CD.
+fn path_display_name(path: &Path) -> String {
+    if let Some(label) = cd::cd_track_label(path) {
+        return label;
+    }
+    path.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn append_paths_to_queue(queue: &mut Vec<PathBuf>, paths: impl IntoIterator<Item = PathBuf>) {
@@ -902,9 +945,7 @@ fn move_playlist_to_folder(
     let order = library
         .playlists
         .iter()
-        .filter(|playlist| {
-            playlist.folder_id.as_deref() == folder_id && playlist.id != playlist_id
-        })
+        .filter(|playlist| playlist.folder_id.as_deref() == folder_id && playlist.id != playlist_id)
         // Le plus grand rang + 1, et non le nombre d'éléments : après un
         // départ, les rangs ont des « trous » et deux éléments auraient le même.
         .map(|playlist| playlist.order + 1)
@@ -1013,6 +1054,19 @@ pub struct SolarSoundApp {
     track_metadata_loader: TrackMetadataLoader,
     track_metadata: HashMap<PathBuf, Result<CachedTrackMetadata, String>>,
     pending_track_metadata: HashSet<PathBuf>,
+    /// Intensité de la piste en cours (barre de progression « intensité »).
+    timeline_levels: Vec<f32>,
+    timeline_cache: HashMap<PathBuf, TimelineAnalysis>,
+    timeline_job: Option<TimelineJob>,
+    /// Durée mesurée par l'analyse, quand le fichier n'en annonce pas.
+    measured_duration: Option<Duration>,
+    /// Lecteurs de CD proposés quand il y en a plusieurs.
+    cd_picker: Option<Vec<char>>,
+    /// Piste de CD en cours : son intensité vient des secteurs déjà lus.
+    cd_levels_track: Option<(char, u8)>,
+    /// Recherche en ligne (MusicBrainz / CUETools) des métadonnées du CD ajouté.
+    cd_metadata_events: Option<Receiver<CdMetadataEvent>>,
+    last_cd_levels_refresh: Instant,
     selected_index: Option<usize>,
     current_index: Option<usize>,
     playback_state: PlaybackState,
@@ -1295,6 +1349,14 @@ impl SolarSoundApp {
             track_metadata_loader,
             track_metadata: HashMap::new(),
             pending_track_metadata: HashSet::new(),
+            timeline_levels: Vec::new(),
+            timeline_cache: HashMap::new(),
+            timeline_job: None,
+            measured_duration: None,
+            cd_picker: None,
+            cd_levels_track: None,
+            cd_metadata_events: None,
+            last_cd_levels_refresh: Instant::now(),
             selected_index,
             current_index: None,
             playback_state: PlaybackState::Stopped,
@@ -1855,7 +1917,9 @@ impl SolarSoundApp {
                         self.mark_session_dirty();
                     }
                 }
-                Ok(PlayerEvent::Duration(duration)) => self.duration = duration,
+                Ok(PlayerEvent::Duration(duration)) => {
+                    self.duration = duration.or(self.measured_duration);
+                }
                 Ok(PlayerEvent::Error(message)) => self.error_message = Some(message),
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -2179,11 +2243,290 @@ impl SolarSoundApp {
         self.duration = None;
         self.mark_session_dirty();
         self.error_message = None;
-        if let Err(error) = self.player.play_file_at(path, start_position) {
-            self.playback_state = PlaybackState::Stopped;
-            self.error_message = Some(format!(
-                "impossible d’envoyer la commande de lecture : {error}"
-            ));
+        match self.player.play_file_at(path.clone(), start_position) {
+            Ok(()) => self.start_timeline_analysis(path),
+            Err(error) => {
+                self.playback_state = PlaybackState::Stopped;
+                self.error_message = Some(format!(
+                    "impossible d’envoyer la commande de lecture : {error}"
+                ));
+            }
+        }
+    }
+
+    /// Lance (ou relit depuis le cache) l'analyse d'intensité de la piste jouée.
+    fn start_timeline_analysis(&mut self, path: PathBuf) {
+        if let Some(job) = self.timeline_job.take() {
+            job.cancel.store(true, Ordering::Release);
+        }
+        self.measured_duration = None;
+        self.cd_levels_track = cd::parse_cd_path(&path);
+        if self.cd_levels_track.is_some() {
+            // CD : lecture directe, pas d'analyse préalable (elle ferait tourner
+            // le disque à pleine vitesse). La barre se remplit pendant l'écoute.
+            self.timeline_levels.clear();
+            self.last_cd_levels_refresh = Instant::now() - Duration::from_secs(1);
+            return;
+        }
+        if let Some(cached) = self.timeline_cache.get(&path).cloned() {
+            self.timeline_levels = cached.levels;
+            self.apply_measured_duration(cached.duration);
+            return;
+        }
+        self.timeline_levels.clear();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (sender, receiver) = mpsc::channel();
+        let worker_path = path.clone();
+        let worker_cancel = Arc::clone(&cancel);
+        let spawned = thread::Builder::new()
+            .name("solarsound-timeline-levels".to_owned())
+            .spawn(move || {
+                let partial_sender = sender.clone();
+                let result = analyze_timeline_levels(
+                    &worker_path,
+                    TIMELINE_LEVEL_COUNT,
+                    &worker_cancel,
+                    |levels| {
+                        let _ = partial_sender.send(TimelineEvent::Partial(levels.to_vec()));
+                    },
+                )
+                .map_err(|error| error.to_string());
+                let _ = sender.send(TimelineEvent::Done(result));
+            });
+        match spawned {
+            Ok(_) => {
+                self.timeline_job = Some(TimelineJob {
+                    path,
+                    cancel,
+                    receiver,
+                });
+            }
+            Err(error) => {
+                self.error_message = Some(format!(
+                    "impossible de démarrer l’analyse d’intensité : {error}"
+                ));
+            }
+        }
+    }
+
+    /// Récupère les niveaux d'intensité (analyse du fichier en cours ou CD).
+    fn poll_timeline_analysis(&mut self, context: &egui::Context) {
+        if let Some((drive, track)) = self.cd_levels_track {
+            if self.last_cd_levels_refresh.elapsed() >= Duration::from_millis(250) {
+                self.last_cd_levels_refresh = Instant::now();
+                self.timeline_levels = cd::cd_levels(drive, track, TIMELINE_LEVEL_COUNT);
+            }
+            return;
+        }
+        // Plusieurs messages peuvent être arrivés : on garde le plus récent.
+        loop {
+            let Some(job) = &self.timeline_job else {
+                return;
+            };
+            match job.receiver.try_recv() {
+                Ok(TimelineEvent::Partial(levels)) => self.timeline_levels = levels,
+                Ok(TimelineEvent::Done(result)) => {
+                    let Some(job) = self.timeline_job.take() else {
+                        return;
+                    };
+                    match result {
+                        Ok(analysis) => {
+                            if self.timeline_cache.len() >= TIMELINE_CACHE_LIMIT {
+                                self.timeline_cache.clear();
+                            }
+                            self.timeline_cache
+                                .insert(job.path.clone(), analysis.clone());
+                            self.timeline_levels = analysis.levels;
+                            self.apply_measured_duration(analysis.duration);
+                        }
+                        // La lecture continue : seule la forme d'onde manque.
+                        Err(error) => {
+                            self.error_message =
+                                Some(format!("analyse d’intensité impossible : {error}"));
+                        }
+                    }
+                    return;
+                }
+                Err(TryRecvError::Empty) => {
+                    context.request_repaint_after(Duration::from_millis(250));
+                    return;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    self.timeline_job = None;
+                    self.error_message =
+                        Some("l’analyse d’intensité s’est arrêtée de façon inattendue".to_owned());
+                    return;
+                }
+            }
+        }
+    }
+
+    /// Mémorise la durée mesurée et l'utilise si le fichier n'en annonçait pas
+    /// (sans durée connue, la barre de lecture ne peut pas faire de seek).
+    fn apply_measured_duration(&mut self, measured: Duration) {
+        self.measured_duration = Some(measured);
+        if self.duration.map_or(true, |duration| duration.is_zero()) {
+            self.duration = Some(measured);
+        }
+    }
+
+    fn open_cd_dialog(&mut self) {
+        self.error_message = None;
+        let drives = cd::cd_drives();
+        match drives.as_slice() {
+            [] => self.error_message = Some("aucun lecteur de CD détecté".to_owned()),
+            [drive] => self.add_cd_tracks(*drive),
+            _ => self.cd_picker = Some(drives),
+        }
+    }
+
+    /// Ajoute toutes les pistes audio du CD inséré dans `drive` à la file.
+    fn add_cd_tracks(&mut self, drive: char) {
+        let tracks = match cd::list_audio_tracks(drive) {
+            Ok(tracks) if tracks.is_empty() => {
+                self.error_message = Some(format!("aucune piste audio sur le CD ({drive}:)"));
+                return;
+            }
+            Ok(tracks) => tracks,
+            Err(error) => {
+                self.error_message = Some(format!("impossible de lire le CD ({drive}:) : {error}"));
+                return;
+            }
+        };
+        let mut paths = Vec::with_capacity(tracks.len());
+        for track in &tracks {
+            let path = PathBuf::from(cd::make_cd_uri(drive, track.number));
+            // Pas de tags sur un CD : titre, album et durée viennent du disque.
+            self.track_metadata.insert(
+                path.clone(),
+                Ok(CachedTrackMetadata {
+                    display: TrackDisplayMetadata {
+                        title: format!("Piste {:02}", track.number),
+                        artist: String::new(),
+                        album: format!("CD audio ({drive}:)"),
+                        duration: Some(track.duration),
+                    },
+                    cover: None,
+                    cover_error: None,
+                }),
+            );
+            paths.push(path);
+        }
+        self.start_cd_metadata_lookup(drive);
+        let first_new = self.playlist.len();
+        self.add_files(paths);
+        // Comme un lecteur de CD : la lecture démarre sur la première piste.
+        if self.playlist.len() > first_new {
+            self.play_index(first_new);
+        }
+    }
+
+    /// Cherche en ligne titres, artiste, album et pochette du CD (sans bloquer
+    /// l'interface) ; le résultat est appliqué par `poll_cd_metadata`.
+    fn start_cd_metadata_lookup(&mut self, drive: char) {
+        let Ok(toc) = cd::read_cd_toc(drive) else {
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        let spawned = thread::Builder::new()
+            .name("solarsound-cd-metadata".to_owned())
+            .spawn(move || {
+                let release = fetch_release_by_toc(&toc);
+                let cover = release
+                    .as_ref()
+                    .and_then(|release| release.mbid.as_deref())
+                    .and_then(fetch_cover_art)
+                    .and_then(|bytes| decode_cover_art_thumbnail(&bytes).ok());
+                let _ = sender.send(CdMetadataEvent {
+                    drive,
+                    first_track: toc.first_track,
+                    release,
+                    cover,
+                });
+            });
+        if spawned.is_ok() {
+            self.cd_metadata_events = Some(receiver);
+        }
+    }
+
+    /// Applique aux pistes du CD les métadonnées trouvées en ligne.
+    fn poll_cd_metadata(&mut self, context: &egui::Context) {
+        let Some(receiver) = &self.cd_metadata_events else {
+            return;
+        };
+        let event = match receiver.try_recv() {
+            Ok(event) => event,
+            Err(TryRecvError::Empty) => {
+                context.request_repaint_after(Duration::from_millis(500));
+                return;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.cd_metadata_events = None;
+                return;
+            }
+        };
+        self.cd_metadata_events = None;
+        let Some(release) = event.release else {
+            return; // disque inconnu : les pistes gardent « Piste NN »
+        };
+        let cover = event.cover.map(|thumbnail| {
+            context.load_texture(
+                format!("cd-cover-{}", event.drive),
+                egui::ColorImage::from_rgba_unmultiplied(thumbnail.size, &thumbnail.rgba),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+        let album = if release.album.is_empty() {
+            format!("CD audio ({}:)", event.drive)
+        } else {
+            release.album.clone()
+        };
+        for path in &self.playlist {
+            let Some((drive, track)) = cd::parse_cd_path(path) else {
+                continue;
+            };
+            if drive != event.drive || track < event.first_track {
+                continue;
+            }
+            let Some(Ok(metadata)) = self.track_metadata.get_mut(path) else {
+                continue;
+            };
+            let index = usize::from(track - event.first_track);
+            if let Some(title) = release.tracks.get(index).filter(|title| !title.is_empty()) {
+                metadata.display.title = title.clone();
+            }
+            metadata.display.artist = release.artist.clone();
+            metadata.display.album = album.clone();
+            if cover.is_some() {
+                metadata.cover = cover.clone();
+            }
+        }
+        self.invalidate_search_results();
+    }
+
+    fn draw_cd_picker(&mut self, context: &egui::Context) {
+        let Some(drives) = self.cd_picker.clone() else {
+            return;
+        };
+        let mut chosen = None;
+        let mut open = true;
+        egui::Window::new("Choisir un lecteur de CD")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+            .open(&mut open)
+            .show(context, |ui| {
+                for drive in &drives {
+                    if ui.button(format!("Lecteur {drive}:")).clicked() {
+                        chosen = Some(*drive);
+                    }
+                }
+            });
+        if let Some(drive) = chosen {
+            self.cd_picker = None;
+            self.add_cd_tracks(drive);
+        } else if !open {
+            self.cd_picker = None;
         }
     }
 
@@ -2372,11 +2715,7 @@ impl SolarSoundApp {
             .map(|metadata| metadata.display.title.trim())
             .filter(|title| !title.is_empty())
             .map(str::to_owned)
-            .unwrap_or_else(|| {
-                path.file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| path.display().to_string())
-            })
+            .unwrap_or_else(|| path_display_name(path))
     }
 
     fn current_title(&self) -> String {
@@ -2584,6 +2923,10 @@ impl SolarSoundApp {
                     .clicked()
                 {
                     self.open_folder_dialog();
+                    ui.close_menu();
+                }
+                if ui.button("Ouvrir un CD audio").clicked() {
+                    self.open_cd_dialog();
                     ui.close_menu();
                 }
                 ui.separator();
@@ -2998,9 +3341,14 @@ impl SolarSoundApp {
             }
         }
         if intensity {
-            // TODO : niveaux d'intensité par segment (analyse du fichier) ;
-            // sans analyse, la barre affiche des points comme avant le calcul.
-            style::paint_intensity_progress(ui, bar_rect, progress, &[], centered);
+            // Tant que l'analyse n'est pas finie, la barre affiche des points.
+            style::paint_intensity_progress(
+                ui,
+                bar_rect,
+                progress,
+                &self.timeline_levels,
+                centered,
+            );
         } else {
             style::paint_classic_progress(ui, bar_rect, progress);
         }
@@ -3441,17 +3789,19 @@ impl SolarSoundApp {
             {
                 self.open_folder_dialog();
             }
-            // La lecture de CD audio n'est pas encore migrée : bouton visible
-            // comme dans l'original, mais inactif.
-            icon_text_button(
+            if icon_text_button(
                 ui,
                 "vinyle.svg",
                 include_bytes!("../assets/icons/vinyle.svg"),
                 "CD audio",
                 18.0,
-                false,
+                true,
             )
-            .on_disabled_hover_text("Lecture de CD audio : pas encore migrée");
+            .on_hover_text("Ajouter les pistes du CD audio inséré")
+            .clicked()
+            {
+                self.open_cd_dialog();
+            }
             if icon_text_button(
                 ui,
                 "retirer.svg",
@@ -3649,10 +3999,8 @@ impl SolarSoundApp {
             let visible: Vec<usize> = (0..self.playlist.len())
                 .filter(|&index| {
                     query.is_empty()
-                        || self.playlist[index]
-                            .file_name()
-                            .map(|name| name.to_string_lossy().to_lowercase())
-                            .unwrap_or_default()
+                        || path_display_name(&self.playlist[index])
+                            .to_lowercase()
                             .contains(&query)
                 })
                 .collect();
@@ -3663,10 +4011,7 @@ impl SolarSoundApp {
                     for &index in &visible[range] {
                         let path = self.playlist[index].clone();
                         let is_video = classify_media_file(&path) == MediaKind::Video;
-                        let filename = path
-                            .file_name()
-                            .map(|name| name.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| path.display().to_string());
+                        let filename = path_display_name(&path);
                         let metadata = self.track_metadata.get(&path);
                         let artist = metadata
                             .and_then(|result| result.as_ref().ok())
@@ -4056,7 +4401,10 @@ impl eframe::App for SolarSoundApp {
         self.poll_folder_scan();
         self.poll_library_index_scan();
         self.poll_track_metadata(context);
+        self.poll_timeline_analysis(context);
+        self.poll_cd_metadata(context);
         self.receive_player_events();
+        self.draw_cd_picker(context);
         self.poll_playlist_job(context);
         let dropped_files = context.input(|input| input.raw.dropped_files.clone());
         // Sur « Mes Playlists », un dossier déposé devient une playlist.
@@ -4572,13 +4920,13 @@ mod tests {
         favorites_playlist_index, format_duration, gain_to_python_volume, generate_mood_mix,
         is_favorite_path, loop_mode_value, move_item, move_playlist_folder_step,
         move_playlist_step, move_playlist_to_folder, moved_index, next_loop_mode,
-        next_playback_index, next_playlist_index, play_mode_value, playback_modes,
-        playback_progress, previous_playback_index, previous_playlist_index, python_volume_to_gain,
-        remove_custom_playlist_track, rename_custom_playlist, rename_playlist_folder,
-        scan_library_index, set_custom_playlist_moods, set_playlist_folder_expanded,
-        shuffled_indices, spawn_folder_scan, startup_resume_position, toggle_favorite,
-        FolderScanEvent, FolderScanResult, LibraryIndexOutcome, LoopMode, MediaKind, PlaybackOrder,
-        SearchAction, TrackMetadataLoader,
+        next_playback_index, next_playlist_index, path_display_name, play_mode_value,
+        playback_modes, playback_progress, previous_playback_index, previous_playlist_index,
+        python_volume_to_gain, remove_custom_playlist_track, rename_custom_playlist,
+        rename_playlist_folder, scan_library_index, set_custom_playlist_moods,
+        set_playlist_folder_expanded, shuffled_indices, spawn_folder_scan, startup_resume_position,
+        toggle_favorite, FolderScanEvent, FolderScanResult, LibraryIndexOutcome, LoopMode,
+        MediaKind, PlaybackOrder, SearchAction, TrackMetadataLoader,
     };
     use crate::ui::playback_state_label;
     use solarsound::domain::{CustomPlaylist, PlaylistLibrary, Track};
@@ -4675,6 +5023,14 @@ mod tests {
                 )
         }));
         assert!(build_search_results(" ", &tracks, &playlists, 8).is_empty());
+    }
+
+    #[test]
+    fn cd_tracks_are_audio_and_get_a_readable_name() {
+        let cd_track = PathBuf::from("cdda:///D:/track/7");
+        assert_eq!(classify_media_file(&cd_track), MediaKind::Audio);
+        assert_eq!(path_display_name(&cd_track), "Piste 07 (D:)");
+        assert_eq!(path_display_name(&PathBuf::from("musique/a.mp3")), "a.mp3");
     }
 
     #[test]

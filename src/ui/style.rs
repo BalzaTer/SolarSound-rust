@@ -260,7 +260,8 @@ pub fn group_box<R>(
                 + 1.0
         })
         .sum();
-    let label_rect = Rect::from_min_size(pos2(left + 10.0, top - 9.0), vec2(text_width + 12.0, 18.0));
+    let label_rect =
+        Rect::from_min_size(pos2(left + 10.0, top - 9.0), vec2(text_width + 12.0, 18.0));
     painter.rect_filled(label_rect, 0.0, BG);
     paint_spaced_text(
         painter,
@@ -338,7 +339,8 @@ pub fn slider_v(
     let travel_bottom = (rect.bottom() - 7.0).max(travel_top + 1.0);
     if let Some(pointer) = response.interact_pointer_pos() {
         if response.is_pointer_button_down_on() || response.clicked() {
-            let ratio = 1.0 - ((pointer.y - travel_top) / (travel_bottom - travel_top)).clamp(0.0, 1.0);
+            let ratio =
+                1.0 - ((pointer.y - travel_top) / (travel_bottom - travel_top)).clamp(0.0, 1.0);
             let new_value = min + ratio * (max - min);
             if (new_value - *value).abs() > f32::EPSILON {
                 *value = new_value;
@@ -369,15 +371,8 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
     checkbox_with_font(ui, checked, label, FontId::proportional(13.0))
 }
 
-pub fn checkbox_with_font(
-    ui: &mut Ui,
-    checked: &mut bool,
-    label: &str,
-    font: FontId,
-) -> Response {
-    let galley = ui
-        .painter()
-        .layout_no_wrap(label.to_owned(), font, TEXT);
+pub fn checkbox_with_font(ui: &mut Ui, checked: &mut bool, label: &str, font: FontId) -> Response {
+    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, TEXT);
     let size = vec2(16.0 + 8.0 + galley.size().x, 22.0);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
@@ -394,7 +389,10 @@ pub fn checkbox_with_font(
     painter.rect_filled(box_rect, 3.0, if *checked { ACCENT } else { BG_SECONDARY });
     painter.rect_stroke(box_rect, 3.0, Stroke::new(1.0, border));
     painter.galley(
-        pos2(box_rect.right() + 8.0, rect.center().y - galley.size().y * 0.5),
+        pos2(
+            box_rect.right() + 8.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
         galley,
         TEXT,
     );
@@ -414,7 +412,11 @@ pub fn round_button(
     hover_stroke: Color32,
     enabled: bool,
 ) -> (Response, Rect, bool) {
-    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let active = enabled && (response.hovered() || response.is_pointer_button_down_on());
     let (fill, stroke) = if !enabled {
@@ -490,11 +492,7 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
     // Lueur diffuse (QGraphicsDropShadowEffect, flou 30).
     for layer in 0..10 {
         let grow = (10 - layer) as f32 * 2.8;
-        painter.rect_filled(
-            rect.expand(grow),
-            radius + grow,
-            rgba(245, 166, 35, 6),
-        );
+        painter.rect_filled(rect.expand(grow), radius + grow, rgba(245, 166, 35, 6));
     }
     painter.rect_filled(rect, radius, with_alpha(BG_SECONDARY, 140));
 
@@ -559,7 +557,8 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
     let amplitude = h * 0.4 - 3.0;
     let idle: Vec<f32> = (0..count)
         .map(|index| {
-            0.05 + 0.035 * (index as f32 / (count - 1) as f32 * 3.0 * std::f32::consts::PI + phase).sin()
+            0.05 + 0.035
+                * (index as f32 / (count - 1) as f32 * 3.0 * std::f32::consts::PI + phase).sin()
         })
         .collect();
     let values: &[f32] = if active > 0.03 && levels.len() >= 2 {
@@ -589,10 +588,16 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
         let t = ((y - gradient_top) / (gradient_bottom - gradient_top)).clamp(0.0, 1.0);
         let (color, alpha) = if t < 0.55 {
             let k = t / 0.55;
-            (lerp_color(COL_FLARE, ACCENT, k), 215.0 + (190.0 - 215.0) * k)
+            (
+                lerp_color(COL_FLARE, ACCENT, k),
+                215.0 + (190.0 - 215.0) * k,
+            )
         } else {
             let k = (t - 0.55) / 0.45;
-            (lerp_color(ACCENT, ACCENT_DARK, k), 190.0 + (150.0 - 190.0) * k)
+            (
+                lerp_color(ACCENT, ACCENT_DARK, k),
+                190.0 + (150.0 - 190.0) * k,
+            )
         };
         with_alpha(color, alpha as u8)
     };
@@ -649,6 +654,22 @@ pub fn paint_intensity_progress(
 ) {
     let painter = ui.painter();
     let gap = 2.0;
+    // Largeur minimale d'une barre : au-delà, on regroupe les niveaux pour
+    // que la forme d'onde tienne toujours dans le rectangle.
+    let min_bar_width = 2.0;
+    let max_bars = (((rect.width() + gap) / (min_bar_width + gap)) as usize).max(1);
+    let fitted: Vec<f32> = if levels.len() > max_bars {
+        (0..max_bars)
+            .map(|bar| {
+                let start = bar * levels.len() / max_bars;
+                let end = ((bar + 1) * levels.len() / max_bars).clamp(start + 1, levels.len());
+                levels[start..end].iter().sum::<f32>() / (end - start) as f32
+            })
+            .collect()
+    } else {
+        levels.to_vec()
+    };
+    let levels = fitted.as_slice();
     let count = if levels.is_empty() {
         ((rect.width() / 4.0) as usize).max(1)
     } else {
@@ -735,7 +756,10 @@ pub fn paint_tab(
         image.tint(tint).paint_at(ui, icon_rect);
     }
     ui.painter().galley(
-        pos2(icon_rect.right() + 8.0, rect.center().y - galley.size().y * 0.5),
+        pos2(
+            icon_rect.right() + 8.0,
+            rect.center().y - galley.size().y * 0.5,
+        ),
         ui.painter()
             .layout_no_wrap(label.to_owned(), FontId::proportional(13.0), text_color),
         text_color,

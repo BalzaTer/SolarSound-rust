@@ -1,4 +1,6 @@
 pub mod audio;
+pub mod cd;
+pub mod cd_metadata;
 pub mod domain;
 pub mod metadata;
 pub mod paths;

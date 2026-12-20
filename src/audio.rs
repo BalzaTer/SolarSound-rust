@@ -6,8 +6,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, RwLock};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use crate::cd;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, SampleFormat, SizedSample};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -887,6 +888,12 @@ pub fn decode_audio_file(path: &Path) -> AudioResult<DecodedAudio> {
 }
 
 fn prepare_audio_file(path: &Path) -> AudioResult<PreparedDecoder> {
+    if let Some((drive, track)) = cd::parse_cd_path(path) {
+        // Piste de CD : exposée comme un fichier WAV (voir `cd.rs`).
+        let mut hint = Hint::new();
+        hint.with_extension("wav");
+        return prepare_audio_source(Box::new(cd::open_cd_source(drive, track)?), &hint);
+    }
     let file = Box::new(File::open(path)?);
     let mut hint = Hint::new();
     if let Some(extension) = path.extension().and_then(|extension| extension.to_str()) {
@@ -1026,6 +1033,153 @@ fn decode_audio_all(mut prepared: PreparedDecoder) -> AudioResult<DecodedAudio> 
         channels: prepared.channels,
         samples,
     })
+}
+
+/// Nombre de frames par fenêtre d'énergie lors de l'analyse d'intensité.
+const LEVEL_WINDOW_FRAMES: u32 = 2048;
+
+/// Résultat de l'analyse d'une piste.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TimelineAnalysis {
+    /// Intensité (0.0..=1.0) de segments régulièrement répartis sur la piste.
+    pub levels: Vec<f32>,
+    /// Durée réellement décodée. Utile quand l'en-tête du fichier n'en donne
+    /// pas (MP3 sans en-tête Xing) : sans durée, la barre ne peut pas seek.
+    pub duration: Duration,
+}
+
+/// Calcule `count` niveaux d'intensité (0.0..=1.0) répartis sur toute la piste,
+/// pour la barre de progression « intensité ».
+///
+/// Même calcul que la version Python (`get_timeline_levels`) : on fait la
+/// moyenne des valeurs absolues des canaux, puis la valeur efficace (RMS) de
+/// chaque segment, normalisée par le segment le plus fort.
+///
+/// On ne connaît pas toujours la durée à l'avance (certains MP3), donc on
+/// stocke d'abord l'énergie de petites fenêtres de taille fixe, puis on les
+/// regroupe en `count` segments une fois le fichier entièrement lu.
+///
+/// Quand la durée est connue, `on_partial` reçoit régulièrement les niveaux
+/// déjà calculés (les segments pas encore atteints valent 0) : la barre se
+/// remplit pendant l'analyse au lieu d'attendre la fin du décodage.
+///
+/// Les pistes de CD ne passent pas par là (voir `cd::cd_levels`) : relire le
+/// disque en plus de la lecture le ferait tourner à pleine vitesse.
+pub fn analyze_timeline_levels(
+    path: &Path,
+    count: usize,
+    cancel: &AtomicBool,
+    mut on_partial: impl FnMut(&[f32]),
+) -> AudioResult<TimelineAnalysis> {
+    if count == 0 {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "aucun segment demandé").into());
+    }
+    if cd::is_cd_path(path) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pas d'analyse préalable pour un CD",
+        )
+        .into());
+    }
+    let mut prepared = prepare_audio_file(path)?;
+    let channels = usize::from(prepared.channels);
+    let expected_windows = prepared.duration.map(|duration| {
+        ((duration.as_secs_f64() * f64::from(prepared.sample_rate))
+            / f64::from(LEVEL_WINDOW_FRAMES))
+        .ceil()
+        .max(1.0) as usize
+    });
+    let mut last_partial = Instant::now();
+    let mut windows: Vec<(f64, u32)> = Vec::new();
+    let mut current = (0.0_f64, 0_u32);
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "analyse annulée").into());
+        }
+        let packet = match prepared.format.next_packet() {
+            Ok(packet) => packet,
+            Err(DecodeError::IoError(error)) if error.kind() == io::ErrorKind::UnexpectedEof => {
+                break;
+            }
+            // Fin de fichier « sale » (tag en fin de MP3…) : si on a déjà décodé
+            // de l'audio, on garde ce qu'on a au lieu de tout perdre.
+            Err(_) if !windows.is_empty() => break,
+            Err(error) => return Err(Box::new(error)),
+        };
+        if packet.track_id() != prepared.track_id {
+            continue;
+        }
+        match prepared.decoder.decode(&packet) {
+            Ok(audio_buffer) => {
+                let mut sample_buffer =
+                    SampleBuffer::<f32>::new(audio_buffer.capacity() as u64, *audio_buffer.spec());
+                sample_buffer.copy_interleaved_ref(audio_buffer);
+                for frame in sample_buffer.samples().chunks_exact(channels) {
+                    let mono =
+                        frame.iter().map(|sample| sample.abs()).sum::<f32>() / channels as f32;
+                    current.0 += f64::from(mono * mono);
+                    current.1 += 1;
+                    if current.1 == LEVEL_WINDOW_FRAMES {
+                        windows.push(current);
+                        current = (0.0, 0);
+                    }
+                }
+            }
+            Err(DecodeError::DecodeError(_)) => continue,
+            Err(error) => return Err(Box::new(error)),
+        }
+        if let Some(total) = expected_windows {
+            if !windows.is_empty() && last_partial.elapsed() >= Duration::from_millis(150) {
+                on_partial(&bucket_levels(&windows, total.max(windows.len()), count));
+                last_partial = Instant::now();
+            }
+        }
+    }
+    if current.1 > 0 {
+        windows.push(current);
+    }
+    if windows.is_empty() {
+        return Err(
+            io::Error::new(io::ErrorKind::InvalidData, "aucun échantillon audio décodé").into(),
+        );
+    }
+    let total_frames: u64 = windows.iter().map(|window| u64::from(window.1)).sum();
+    Ok(TimelineAnalysis {
+        levels: bucket_levels(&windows, windows.len(), count),
+        duration: Duration::from_secs_f64(total_frames as f64 / f64::from(prepared.sample_rate)),
+    })
+}
+
+/// Regroupe des fenêtres `(somme des carrés, nombre de frames)` en `count`
+/// niveaux RMS normalisés par le plus fort. `total_windows` est le nombre de
+/// fenêtres de la piste entière : s'il dépasse `windows.len()` (analyse en
+/// cours), les segments pas encore atteints valent 0.
+fn bucket_levels(windows: &[(f64, u32)], total_windows: usize, count: usize) -> Vec<f32> {
+    let available = windows.len();
+    let mut levels: Vec<f32> = (0..count)
+        .map(|bucket| {
+            let start = bucket * total_windows / count;
+            let end = ((bucket + 1) * total_windows / count).max(start + 1);
+            if start >= available {
+                return 0.0;
+            }
+            let (energy, frames) = windows[start..end.min(available)]
+                .iter()
+                .fold((0.0_f64, 0_u64), |(energy, frames), window| {
+                    (energy + window.0, frames + u64::from(window.1))
+                });
+            if frames == 0 {
+                0.0
+            } else {
+                (energy / frames as f64).sqrt() as f32
+            }
+        })
+        .collect();
+    let peak = levels.iter().copied().fold(1e-6_f32, f32::max);
+    for level in &mut levels {
+        *level = (*level / peak).clamp(0.0, 1.0);
+    }
+    levels
 }
 
 fn decode_to_ring(
@@ -1395,10 +1549,10 @@ fn build_stream_for_format(
 #[cfg(test)]
 mod tests {
     use super::{
-        decode_audio_source, decode_to_ring, map_frame_to_output, position_to_output_frame,
-        prepare_audio_source, push_frame, seek_prepared_decoder, to_surround_frame,
-        EqualizerConfig, EqualizerMode, EqualizerProcessor, SpatialConfig, SpatialProcessor,
-        StreamingResampler, SurroundChannel,
+        analyze_timeline_levels, bucket_levels, decode_audio_source, decode_to_ring,
+        map_frame_to_output, position_to_output_frame, prepare_audio_source, push_frame,
+        seek_prepared_decoder, to_surround_frame, EqualizerConfig, EqualizerMode,
+        EqualizerProcessor, SpatialConfig, SpatialProcessor, StreamingResampler, SurroundChannel,
     };
     use rtrb::RingBuffer;
     use std::io::Cursor;
@@ -1835,6 +1989,84 @@ mod tests {
         stop.store(true, std::sync::atomic::Ordering::Release);
 
         assert!(!push_frame(&mut producer, [1.0; 6], &stop));
+    }
+
+    #[test]
+    fn bucket_levels_normalizes_rms_by_the_loudest_segment() {
+        // 4 fenêtres : silence, faible, fort, faible -> 2 segments.
+        let windows = [(0.0, 100), (100.0, 100), (400.0, 100), (100.0, 100)];
+        let levels = bucket_levels(&windows, windows.len(), 2);
+        assert_eq!(levels.len(), 2);
+        // segment 0 : sqrt(100/200)=0.707 ; segment 1 : sqrt(500/200)=1.58 (max)
+        assert!((levels[1] - 1.0).abs() < 1e-6);
+        assert!((levels[0] - (0.5_f32).sqrt() / 2.5_f32.sqrt()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn partial_levels_leave_unreached_segments_at_zero() {
+        // 2 fenêtres lues sur 8 attendues, 4 segments : seul le 1er est connu.
+        let levels = bucket_levels(&[(4.0, 4), (4.0, 4)], 8, 4);
+        assert_eq!(levels, vec![1.0, 0.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn bucket_levels_handles_fewer_windows_than_segments() {
+        let levels = bucket_levels(&[(4.0, 4)], 1, 8);
+        assert_eq!(levels.len(), 8);
+        assert!(levels.iter().all(|level| (*level - 1.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn timeline_levels_follow_the_loudness_of_a_wave_file() {
+        // 1 s de quasi-silence puis 1 s fort, à 8 kHz stéréo.
+        let mut samples = Vec::new();
+        for _ in 0..8_000 {
+            samples.extend_from_slice(&[100_i16, -100]);
+        }
+        for _ in 0..8_000 {
+            samples.extend_from_slice(&[20_000_i16, -20_000]);
+        }
+        let path =
+            std::env::temp_dir().join(format!("solarsound-levels-{}.wav", std::process::id()));
+        std::fs::write(&path, stereo_wave(&samples, 8_000)).expect("écriture");
+        let levels = analyze_timeline_levels(&path, 10, &AtomicBool::new(false), |_| {});
+        let _ = std::fs::remove_file(&path);
+        let analysis = levels.expect("analyse");
+        assert!((analysis.duration.as_secs_f64() - 2.0).abs() < 0.01);
+        let levels = analysis.levels;
+        assert_eq!(levels.len(), 10);
+        assert!(levels[..4].iter().all(|level| *level < 0.05));
+        assert!(levels[6..].iter().all(|level| *level > 0.95));
+    }
+
+    #[test]
+    fn timeline_analysis_can_be_cancelled() {
+        let path = std::env::temp_dir().join(format!(
+            "solarsound-levels-cancel-{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&path, stereo_wave(&[1_000_i16; 4_000], 8_000)).expect("écriture");
+        let result = analyze_timeline_levels(&path, 10, &AtomicBool::new(true), |_| {});
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn decodes_a_cd_track_exposed_as_a_wave_source() {
+        let (rip, _) = crate::cd::tests::fake_track(30);
+        let mut hint = Hint::new();
+        hint.with_extension("wav");
+        let prepared = prepare_audio_source(Box::new(rip.source()), &hint).expect("préparation");
+        assert_eq!(prepared.sample_rate, 44_100);
+        assert_eq!(prepared.channels, 2);
+        // 30 secteurs = 0,4 s ; la durée vient de l'en-tête WAV.
+        let duration = prepared.duration.expect("durée connue");
+        assert!((duration.as_secs_f64() - 0.4).abs() < 0.001);
+
+        // Le seek précis fonctionne comme pour un fichier WAV.
+        let mut seeked = prepare_audio_source(Box::new(rip.source()), &hint).expect("préparation");
+        seek_prepared_decoder(&mut seeked, Duration::from_millis(200)).expect("seek");
+        assert!(seeked.seek_target_ts.is_some());
     }
 
     fn stereo_wave(samples: &[i16], sample_rate: u32) -> Vec<u8> {
