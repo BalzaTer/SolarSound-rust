@@ -7,13 +7,14 @@
 
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui};
 
+use solarsound::audio::SpatialConfig;
+
 use super::style;
 use super::{
-    svg_image, SolarSoundApp, ACCENT, BG, BG_LIST, BG_SECONDARY, BORDER, BORDER_BRIGHT, TEXT,
-    TEXT_MUTED, TEXT_SECONDARY,
+    accent, accent_dark, bg, bg_list, bg_secondary, border, border_bright, text_muted,
+    text_primary, text_secondary, SolarSoundApp,
 };
 
-const CH_FRONT: Color32 = ACCENT;
 const CH_CENTER: Color32 = Color32::from_rgb(0xe8, 0xd5, 0xa0);
 const CH_SURROUND: Color32 = Color32::from_rgb(0x7e, 0xcf, 0xcf);
 const CH_LFE: Color32 = Color32::from_rgb(0xff, 0x6b, 0x35);
@@ -30,6 +31,35 @@ pub(super) struct SpatialUi {
     separation: f32,
     mono: bool,
     invert: bool,
+    /// Non affiché dans cet onglet, mais conservé pour la sauvegarde.
+    master_volume: f32,
+}
+
+impl SpatialUi {
+    fn from_config(config: &SpatialConfig) -> Self {
+        Self {
+            // Ordre des curseurs : FL, C, FR, SL, SR, LFE.
+            gains: [
+                config.gain_fl,
+                config.gain_c,
+                config.gain_fr,
+                config.gain_sl,
+                config.gain_sr,
+                config.gain_lfe,
+            ],
+            double_front: config.double_front_to_surround,
+            blend: config.surround_blend,
+            phase: config.phase_to_surround,
+            phase_blend: config.phase_rear_blend,
+            lfe: config.mix_to_lfe,
+            lfe_cutoff: config.lfe_low_pass_hz,
+            lfe_gain: config.lfe_gain,
+            separation: config.stereo_separation,
+            mono: config.mix_mono,
+            invert: config.invert_stereo,
+            master_volume: config.master_volume,
+        }
+    }
 }
 
 pub(super) struct EqUi {
@@ -82,22 +112,54 @@ const EQ_PRESETS: [(&str, [f32; 8]); 4] = [
     ("Rock", [4.0, 3.0, 1.0, -1.0, -2.0, 1.0, 3.0, 4.0]),
 ];
 
+impl PanelState {
+    /// État des panneaux d'après la configuration enregistrée dans la session.
+    pub(super) fn with_spatial(config: &SpatialConfig) -> Self {
+        let defaults = Self::default();
+        Self {
+            spatial: SpatialUi::from_config(config),
+            rotation: RotationUi {
+                enabled: config.rotation_enabled,
+                speed: config.rotation_speed,
+                spread: config.rotation_spread,
+                ..defaults.rotation
+            },
+            ..defaults
+        }
+    }
+
+    /// Configuration moteur correspondant aux onglets 5.1 et Rotation.
+    pub(super) fn spatial_config(&self) -> SpatialConfig {
+        let spatial = &self.spatial;
+        SpatialConfig {
+            gain_fl: spatial.gains[0],
+            gain_c: spatial.gains[1],
+            gain_fr: spatial.gains[2],
+            gain_sl: spatial.gains[3],
+            gain_sr: spatial.gains[4],
+            gain_lfe: spatial.gains[5],
+            double_front_to_surround: spatial.double_front,
+            surround_blend: spatial.blend,
+            phase_to_surround: spatial.phase,
+            phase_rear_blend: spatial.phase_blend,
+            mix_to_lfe: spatial.lfe,
+            lfe_low_pass_hz: spatial.lfe_cutoff,
+            lfe_gain: spatial.lfe_gain,
+            master_volume: spatial.master_volume,
+            stereo_separation: spatial.separation,
+            mix_mono: spatial.mono,
+            invert_stereo: spatial.invert,
+            rotation_enabled: self.rotation.enabled,
+            rotation_speed: self.rotation.speed,
+            rotation_spread: self.rotation.spread,
+        }
+    }
+}
+
 impl Default for PanelState {
     fn default() -> Self {
         Self {
-            spatial: SpatialUi {
-                gains: [1.0; 6],
-                double_front: false,
-                blend: 1.0,
-                phase: false,
-                phase_blend: 1.0,
-                lfe: false,
-                lfe_cutoff: 120.0,
-                lfe_gain: 1.0,
-                separation: 1.0,
-                mono: false,
-                invert: false,
-            },
+            spatial: SpatialUi::from_config(&SpatialConfig::default()),
             eq: EqUi {
                 enabled: true,
                 preset: "Plat".to_owned(),
@@ -149,7 +211,7 @@ fn page<R>(ui: &mut Ui, add_contents: impl FnOnce(&mut Ui) -> R) -> R {
 fn caption(ui: &mut Ui, text: &str, extra_top: f32) {
     ui.add_space(extra_top);
     ui.vertical_centered(|ui| {
-        style::spaced_label(ui, text, FontId::proportional(10.0), TEXT_MUTED, 3.0);
+        style::spaced_label(ui, text, FontId::proportional(10.0), text_muted(), 3.0);
     });
 }
 
@@ -160,7 +222,7 @@ fn value_text(ui: &mut Ui, width: f32, text: &str) {
         egui::Align2::LEFT_CENTER,
         text,
         FontId::monospace(12.0),
-        ACCENT,
+        accent(),
     );
 }
 
@@ -189,7 +251,7 @@ fn channel_slider(ui: &mut Ui, name: &str, color: Color32, value: &mut f32) -> b
             egui::Align2::LEFT_CENTER,
             format!("{:.1}", *value),
             FontId::monospace(11.0),
-            TEXT_SECONDARY,
+            text_secondary(),
         );
     });
     changed
@@ -217,7 +279,7 @@ fn slider_row(
                     egui::Align2::LEFT_CENTER,
                     label,
                     FontId::proportional(11.0),
-                    TEXT,
+                    text_primary(),
                 );
             }
             None => {
@@ -226,7 +288,7 @@ fn slider_row(
         }
         let width = (ui.available_width() - value_width - 8.0).max(40.0);
         ui.add_enabled_ui(enabled, |ui| {
-            if style::slider_h(ui, value, range, width, ACCENT, 4.0).changed() {
+            if style::slider_h(ui, value, range, width, accent(), 4.0).changed() {
                 changed = true;
             }
         });
@@ -242,55 +304,6 @@ fn push_button(ui: &mut Ui, label: &str) -> egui::Response {
 // ───────────────────────── Implémentation des onglets ─────────────────────────
 
 impl SolarSoundApp {
-    pub(super) fn draw_video_tab(&mut self, ui: &mut Ui) {
-        ui.spacing_mut().item_spacing.y = 8.0;
-        let frame_height = (ui.available_height() - 60.0).clamp(180.0, 260.0);
-        let (rect, _) = ui.allocate_exact_size(
-            vec2(ui.available_width() - 2.0, frame_height),
-            Sense::hover(),
-        );
-        let rect = rect.translate(vec2(1.0, 8.0));
-        ui.painter().rect_filled(rect, 6.0, BG);
-        ui.painter()
-            .rect_stroke(rect, 6.0, Stroke::new(1.0, BORDER));
-        let icon_rect = Rect::from_center_size(
-            pos2(rect.center().x, rect.center().y - 38.0),
-            vec2(40.0, 40.0),
-        );
-        svg_image(
-            "video.svg",
-            include_bytes!("../../assets/icons/video.svg"),
-            40.0,
-            TEXT_MUTED,
-        )
-        .paint_at(ui, icon_rect);
-        ui.painter().text(
-            pos2(rect.center().x, rect.center().y + 4.0),
-            egui::Align2::CENTER_CENTER,
-            "Lecteur vidéo",
-            FontId::proportional(19.0),
-            TEXT_SECONDARY,
-        );
-        ui.painter().text(
-            pos2(rect.center().x, rect.center().y + 28.0),
-            egui::Align2::CENTER_CENTER,
-            "Les vidéos sont reconnues, mais leur import et leur lecture attendent le moteur vidéo.",
-            FontId::proportional(12.0),
-            Color32::from_rgb(0xe8, 0xd5, 0xa0),
-        );
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.spacing_mut().item_spacing.x = 4.0;
-            ui.spacing_mut().button_padding = vec2(8.0, 2.0);
-            for label in ["◀", "▶ / □", "■", "▶|"] {
-                ui.add_enabled(false, egui::Button::new(label));
-            }
-            ui.label(egui::RichText::new("00:00 / 00:00").size(12.0));
-            ui.add_enabled(false, egui::Button::new("Vitesse 1.0×"));
-        });
-    }
-
     fn refresh_spatial_indicator(&mut self) {
         let spatial = &self.panels.spatial;
         let mut active = Vec::new();
@@ -314,9 +327,9 @@ impl SolarSoundApp {
             style::group_box(ui, "MIXAGE DES CANAUX 5.1", |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
                 caption(ui, "— AVANT —", 0.0);
-                changed |= channel_slider(ui, "FL", CH_FRONT, &mut s.gains[0]);
+                changed |= channel_slider(ui, "FL", accent(), &mut s.gains[0]);
                 changed |= channel_slider(ui, "C", CH_CENTER, &mut s.gains[1]);
-                changed |= channel_slider(ui, "FR", CH_FRONT, &mut s.gains[2]);
+                changed |= channel_slider(ui, "FR", accent(), &mut s.gains[2]);
                 caption(ui, "— SURROUND + LFE —", 4.0);
                 changed |= channel_slider(ui, "SL", CH_SURROUND, &mut s.gains[3]);
                 changed |= channel_slider(ui, "SR", CH_SURROUND, &mut s.gains[4]);
@@ -325,7 +338,7 @@ impl SolarSoundApp {
                     ui.label(
                         egui::RichText::new("0.0 = muet  ·  1.0 = normal  ·  2.0 = amplifié")
                             .size(10.0)
-                            .color(BORDER_BRIGHT),
+                            .color(border_bright()),
                     );
                 });
             });
@@ -369,8 +382,9 @@ impl SolarSoundApp {
             });
             style::group_box(ui, "MIXAGE MONO → CAISSON DE BASSE (LFE)", |ui| {
                 ui.spacing_mut().item_spacing.y = 8.0;
-                changed |= style::checkbox(ui, &mut s.lfe, "Activer le mixage mono vers le caisson")
-                    .changed();
+                changed |=
+                    style::checkbox(ui, &mut s.lfe, "Activer le mixage mono vers le caisson")
+                        .changed();
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
                     let (rect, _) = ui.allocate_exact_size(vec2(150.0, 28.0), Sense::hover());
@@ -379,7 +393,7 @@ impl SolarSoundApp {
                         egui::Align2::LEFT_CENTER,
                         "Fréquence de coupure :",
                         FontId::proportional(13.0),
-                        TEXT,
+                        text_primary(),
                     );
                     ui.add_enabled_ui(s.lfe, |ui| {
                         let width = (ui.available_width() - 43.0).max(80.0);
@@ -403,12 +417,12 @@ impl SolarSoundApp {
                         egui::Align2::LEFT_CENTER,
                         "Gain LFE :",
                         FontId::proportional(13.0),
-                        TEXT,
+                        text_primary(),
                     );
                     let width = (ui.available_width() - 35.0 - 8.0).max(40.0);
                     ui.add_enabled_ui(s.lfe, |ui| {
                         let mut v = s.lfe_gain;
-                        if style::slider_h(ui, &mut v, 0.0..=2.0, width, ACCENT, 4.0).changed() {
+                        if style::slider_h(ui, &mut v, 0.0..=2.0, width, accent(), 4.0).changed() {
                             s.lfe_gain = (v * 100.0).round() / 100.0;
                             changed = true;
                         }
@@ -425,18 +439,17 @@ impl SolarSoundApp {
                     None,
                     &mut s.separation,
                     0.0..=1.0,
-                    true,
+                    !s.mono,
                     &text,
                     36.0,
                 );
                 ui.label(
                     egui::RichText::new("0° = mono   ·   180° = stéréo complet")
                         .size(10.0)
-                        .color(TEXT_MUTED),
+                        .color(text_muted()),
                 );
                 changed |= style::checkbox(ui, &mut s.mono, "Mixer en mono  (L+R)/2").changed();
-                changed |=
-                    style::checkbox(ui, &mut s.invert, "Inverser stéréo  (L ↔ R)").changed();
+                changed |= style::checkbox(ui, &mut s.invert, "Inverser stéréo  (L ↔ R)").changed();
             });
         });
         if changed {
@@ -452,12 +465,14 @@ impl SolarSoundApp {
                 ui.spacing_mut().item_spacing.x = 8.0;
                 let label = "EQ actif";
                 let (fill, stroke, text_color) = if eq.enabled {
-                    (ACCENT_DARK_FILL, ACCENT, Color32::from_rgb(0xf5, 0xe6, 0xc0))
+                    (accent_dark(), accent(), Color32::from_rgb(0xf5, 0xe6, 0xc0))
                 } else {
-                    (BG_SECONDARY, BORDER_BRIGHT, TEXT_SECONDARY)
+                    (bg_secondary(), border_bright(), text_secondary())
                 };
                 let button = egui::Button::new(
-                    egui::RichText::new(label).color(text_color).font(style::bold_font(12.0)),
+                    egui::RichText::new(label)
+                        .color(text_color)
+                        .font(style::bold_font(12.0)),
                 )
                 .fill(fill)
                 .stroke(Stroke::new(1.0, stroke));
@@ -561,7 +576,8 @@ impl SolarSoundApp {
         let r = &mut self.panels.rotation;
         if r.enabled {
             r.orbit = (r.orbit + r.speed * std::f32::consts::TAU * time) % std::f32::consts::TAU;
-            ui.ctx().request_repaint_after(std::time::Duration::from_millis(33));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
         }
         page(ui, |ui| {
             style::checkbox_with_font(
@@ -584,10 +600,11 @@ impl SolarSoundApp {
                             slider_row(ui, "", None, &mut value, 0.01..=2.0, true, &text, 70.0);
                             r.speed = (value * 100.0).round() / 100.0;
                             ui.columns(3, |columns| {
-                                for (column, (label, speed)) in columns
-                                    .iter_mut()
-                                    .zip([("Lent", 0.05), ("Moyen", 0.20), ("Rapide", 0.80)])
-                                {
+                                for (column, (label, speed)) in columns.iter_mut().zip([
+                                    ("Lent", 0.05),
+                                    ("Moyen", 0.20),
+                                    ("Rapide", 0.80),
+                                ]) {
                                     if column
                                         .add_sized(
                                             [column.available_width(), 28.0],
@@ -606,7 +623,7 @@ impl SolarSoundApp {
                             ui.label(
                                 egui::RichText::new("0 % = 1 enceinte   /   100 % = 3 enceintes")
                                     .size(10.0)
-                                    .color(TEXT_MUTED),
+                                    .color(text_muted()),
                             );
                         });
                         style::group_box(ui, "ANGLE ENTRE L ET R", |ui| {
@@ -615,7 +632,7 @@ impl SolarSoundApp {
                             ui.label(
                                 egui::RichText::new("0° = mono   /   180° = opposé (défaut)")
                                     .size(10.0)
-                                    .color(TEXT_MUTED),
+                                    .color(text_muted()),
                             );
                         });
                     });
@@ -634,9 +651,12 @@ impl SolarSoundApp {
             ] {
                 ui.horizontal(|ui| {
                     let (dot, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                    ui.painter()
-                        .rect_filled(Rect::from_center_size(dot.center(), vec2(8.0, 8.0)), 2.0, color);
-                    ui.label(egui::RichText::new(text).size(11.0).color(TEXT_SECONDARY));
+                    ui.painter().rect_filled(
+                        Rect::from_center_size(dot.center(), vec2(8.0, 8.0)),
+                        2.0,
+                        color,
+                    );
+                    ui.label(egui::RichText::new(text).size(11.0).color(text_secondary()));
                 });
             }
         });
@@ -652,7 +672,8 @@ impl SolarSoundApp {
         if v.history.len() > 200 {
             v.history.remove(0);
         }
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(40));
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
         page(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 10.0;
             ui.horizontal(|ui| {
@@ -664,12 +685,26 @@ impl SolarSoundApp {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     for (label, preset) in [
-                        ("Très usé", [0.98, 0.008, 0.012, 1.2, 0.004, 10.0, 150.0, 0.18, 6.0, 0.010]),
-                        ("Usé", [1.0, 0.002, 0.004, 0.8, 0.001, 8.0, 40.0, 0.08, 3.5, 0.004]),
-                        ("Neuf", [1.0, 0.0005, 0.001, 0.6, 0.0003, 6.0, 5.0, 0.04, 2.0, 0.001]),
+                        (
+                            "Très usé",
+                            [
+                                0.98, 0.008, 0.012, 1.2, 0.004, 10.0, 150.0, 0.18, 6.0, 0.010,
+                            ],
+                        ),
+                        (
+                            "Usé",
+                            [1.0, 0.002, 0.004, 0.8, 0.001, 8.0, 40.0, 0.08, 3.5, 0.004],
+                        ),
+                        (
+                            "Neuf",
+                            [1.0, 0.0005, 0.001, 0.6, 0.0003, 6.0, 5.0, 0.04, 2.0, 0.001],
+                        ),
                     ] {
                         if ui
-                            .add_sized([ui.spacing().interact_size.x, 26.0], egui::Button::new(label))
+                            .add_sized(
+                                [ui.spacing().interact_size.x, 26.0],
+                                egui::Button::new(label),
+                            )
                             .clicked()
                         {
                             v.speed = preset[0];
@@ -700,50 +735,106 @@ impl SolarSoundApp {
                             .max_rect(Rect::from_min_size(origin, vec2(left_width, 2000.0)))
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                         |ui| {
-                        style::group_box(ui, "MOTEUR", |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            let mut speed = v.speed * 100.0;
-                            let text = format!("{:.2}x", v.speed);
-                            if slider_row(ui, "Vitesse :", None, &mut speed, 1.0..=200.0, true, &text, 44.0) {
-                                v.speed = (speed.round()) / 100.0;
-                            }
-                            let mut random = v.random * 5000.0;
-                            let text = format!("{:.1}%", random / 50.0);
-                            if slider_row(ui, "Aléatoire :", None, &mut random, 0.0..=100.0, true, &text, 44.0) {
-                                v.random = random.round() / 5000.0;
-                            }
-                        });
-                    });
+                            style::group_box(ui, "MOTEUR", |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                let mut speed = v.speed * 100.0;
+                                let text = format!("{:.2}x", v.speed);
+                                if slider_row(
+                                    ui,
+                                    "Vitesse :",
+                                    None,
+                                    &mut speed,
+                                    1.0..=200.0,
+                                    true,
+                                    &text,
+                                    44.0,
+                                ) {
+                                    v.speed = (speed.round()) / 100.0;
+                                }
+                                let mut random = v.random * 5000.0;
+                                let text = format!("{:.1}%", random / 50.0);
+                                if slider_row(
+                                    ui,
+                                    "Aléatoire :",
+                                    None,
+                                    &mut random,
+                                    0.0..=100.0,
+                                    true,
+                                    &text,
+                                    44.0,
+                                ) {
+                                    v.random = random.round() / 5000.0;
+                                }
+                            });
+                        },
+                    );
                     let origin = ui.cursor().min;
                     ui.allocate_new_ui(
                         egui::UiBuilder::new()
                             .max_rect(Rect::from_min_size(origin, vec2(right_width, 2000.0)))
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                         |ui| {
-                        style::group_box(ui, "WOW & FLUTTER", |ui| {
-                            ui.spacing_mut().item_spacing.y = 8.0;
-                            let mut value = v.wow_amount * 5000.0;
-                            let text = format!("{:.1}%", value / 50.0);
-                            if slider_row(ui, "Wow (amplitude) :", Some(150.0), &mut value, 0.0..=100.0, true, &text, 60.0) {
-                                v.wow_amount = value.round() / 5000.0;
-                            }
-                            let mut value = v.wow_rate * 100.0;
-                            let text = format!("{:.2} Hz", value / 100.0);
-                            if slider_row(ui, "Wow (fréquence) :", Some(150.0), &mut value, 5.0..=300.0, true, &text, 60.0) {
-                                v.wow_rate = value.round() / 100.0;
-                            }
-                            let mut value = v.flutter_amount * 10000.0;
-                            let text = format!("{:.2}%", value / 100.0);
-                            if slider_row(ui, "Flutter (amplitude) :", Some(150.0), &mut value, 0.0..=100.0, true, &text, 60.0) {
-                                v.flutter_amount = value.round() / 10000.0;
-                            }
-                            let mut value = v.flutter_rate * 100.0;
-                            let text = format!("{:.1} Hz", value / 100.0);
-                            if slider_row(ui, "Flutter (fréquence) :", Some(150.0), &mut value, 100.0..=2000.0, true, &text, 60.0) {
-                                v.flutter_rate = value.round() / 100.0;
-                            }
-                        });
-                    });
+                            style::group_box(ui, "WOW & FLUTTER", |ui| {
+                                ui.spacing_mut().item_spacing.y = 8.0;
+                                let mut value = v.wow_amount * 5000.0;
+                                let text = format!("{:.1}%", value / 50.0);
+                                if slider_row(
+                                    ui,
+                                    "Wow (amplitude) :",
+                                    Some(150.0),
+                                    &mut value,
+                                    0.0..=100.0,
+                                    true,
+                                    &text,
+                                    60.0,
+                                ) {
+                                    v.wow_amount = value.round() / 5000.0;
+                                }
+                                let mut value = v.wow_rate * 100.0;
+                                let text = format!("{:.2} Hz", value / 100.0);
+                                if slider_row(
+                                    ui,
+                                    "Wow (fréquence) :",
+                                    Some(150.0),
+                                    &mut value,
+                                    5.0..=300.0,
+                                    true,
+                                    &text,
+                                    60.0,
+                                ) {
+                                    v.wow_rate = value.round() / 100.0;
+                                }
+                                let mut value = v.flutter_amount * 10000.0;
+                                let text = format!("{:.2}%", value / 100.0);
+                                if slider_row(
+                                    ui,
+                                    "Flutter (amplitude) :",
+                                    Some(150.0),
+                                    &mut value,
+                                    0.0..=100.0,
+                                    true,
+                                    &text,
+                                    60.0,
+                                ) {
+                                    v.flutter_amount = value.round() / 10000.0;
+                                }
+                                let mut value = v.flutter_rate * 100.0;
+                                let text = format!("{:.1} Hz", value / 100.0);
+                                if slider_row(
+                                    ui,
+                                    "Flutter (fréquence) :",
+                                    Some(150.0),
+                                    &mut value,
+                                    100.0..=2000.0,
+                                    true,
+                                    &text,
+                                    60.0,
+                                ) {
+                                    v.flutter_rate = value.round() / 100.0;
+                                }
+                            });
+                        },
+                    );
                 });
                 style::group_box(ui, "CRÉPITEMENTS & BRUIT DE FOND", |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
@@ -752,22 +843,58 @@ impl SolarSoundApp {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         let mut value = v.crackle_density;
                         let text = format!("{}", value as i32);
-                        if slider_row(ui, "Densité (clics/s) :", Some(120.0), &mut value, 0.0..=300.0, true, &text, 60.0) {
+                        if slider_row(
+                            ui,
+                            "Densité (clics/s) :",
+                            Some(120.0),
+                            &mut value,
+                            0.0..=300.0,
+                            true,
+                            &text,
+                            60.0,
+                        ) {
                             v.crackle_density = value.round();
                         }
                         let mut value = v.crackle_amplitude * 100.0;
                         let text = format!("{}%", value as i32);
-                        if slider_row(ui, "Amplitude :", Some(120.0), &mut value, 0.0..=100.0, true, &text, 60.0) {
+                        if slider_row(
+                            ui,
+                            "Amplitude :",
+                            Some(120.0),
+                            &mut value,
+                            0.0..=100.0,
+                            true,
+                            &text,
+                            60.0,
+                        ) {
                             v.crackle_amplitude = value.round() / 100.0;
                         }
                         let mut value = v.crackle_ms * 2.0;
                         let text = format!("{:.1} ms", value / 2.0);
-                        if slider_row(ui, "Durée clic (ms) :", Some(120.0), &mut value, 1.0..=50.0, true, &text, 60.0) {
+                        if slider_row(
+                            ui,
+                            "Durée clic (ms) :",
+                            Some(120.0),
+                            &mut value,
+                            1.0..=50.0,
+                            true,
+                            &text,
+                            60.0,
+                        ) {
                             v.crackle_ms = value.round() / 2.0;
                         }
                         let mut value = v.hiss * 5000.0;
                         let text = format!("{:.1}%", value / 50.0);
-                        if slider_row(ui, "Bruit de fond (hiss) :", Some(120.0), &mut value, 0.0..=100.0, true, &text, 60.0) {
+                        if slider_row(
+                            ui,
+                            "Bruit de fond (hiss) :",
+                            Some(120.0),
+                            &mut value,
+                            0.0..=100.0,
+                            true,
+                            &text,
+                            60.0,
+                        ) {
                             v.hiss = value.round() / 5000.0;
                         }
                     });
@@ -776,8 +903,6 @@ impl SolarSoundApp {
         });
     }
 }
-
-const ACCENT_DARK_FILL: Color32 = Color32::from_rgb(0xc4, 0x7d, 0x0a);
 
 // ───────────────────────── Dessins spécifiques ─────────────────────────
 
@@ -801,28 +926,28 @@ fn draw_eq_curve(ui: &mut Ui, eq: &mut EqUi) {
         pos2(rect.right() - 14.0, rect.bottom() - 26.0),
     );
     let painter = ui.painter().clone();
-    painter.rect_filled(rect, 6.0, BG_LIST);
-    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, BORDER));
+    painter.rect_filled(rect, 6.0, bg_list());
+    painter.rect_stroke(rect, 6.0, Stroke::new(1.0, border()));
     for gain in [-12.0_f32, -6.0, 0.0, 6.0, 12.0] {
         let y = eq_y(plot, gain);
-        painter.hline(plot.x_range(), y, Stroke::new(1.0, BORDER));
+        painter.hline(plot.x_range(), y, Stroke::new(1.0, border()));
         painter.text(
             pos2(rect.left() + 10.0, y),
             egui::Align2::LEFT_CENTER,
             format!("{}{}", if gain >= 0.0 { "+" } else { "" }, gain as i32),
             FontId::proportional(10.0),
-            TEXT_MUTED,
+            text_muted(),
         );
     }
     for frequency in EQ_FREQUENCIES {
         let x = eq_x(plot, frequency);
-        painter.vline(x, plot.y_range(), Stroke::new(1.0, BORDER));
+        painter.vline(x, plot.y_range(), Stroke::new(1.0, border()));
         painter.text(
             pos2(x, plot.bottom() + 14.0),
             egui::Align2::CENTER_CENTER,
             format!("{}", frequency as i32),
             FontId::proportional(10.0),
-            TEXT_MUTED,
+            text_muted(),
         );
     }
     let to_screen = |(frequency, gain): (f32, f32)| pos2(eq_x(plot, frequency), eq_y(plot, gain));
@@ -830,7 +955,8 @@ fn draw_eq_curve(ui: &mut Ui, eq: &mut EqUi) {
         let span = (20000.0_f32).log10() - (20.0_f32).log10();
         let t = ((position.x - plot.left()) / plot.width()).clamp(0.0, 1.0);
         let frequency = 10.0_f32.powf((20.0_f32).log10() + t * span);
-        let gain = ((plot.center().y - position.y) / (plot.height() * 0.5) * 12.0).clamp(-12.0, 12.0);
+        let gain =
+            ((plot.center().y - position.y) / (plot.height() * 0.5) * 12.0).clamp(-12.0, 12.0);
         (frequency.clamp(20.0, 20000.0), (gain * 2.0).round() / 2.0)
     };
 
@@ -878,7 +1004,11 @@ fn draw_eq_curve(ui: &mut Ui, eq: &mut EqUi) {
     }
 
     // Courbe lissée (Catmull-Rom) à travers les points.
-    let points: Vec<Pos2> = eq.free_points.iter().map(|&point| to_screen(point)).collect();
+    let points: Vec<Pos2> = eq
+        .free_points
+        .iter()
+        .map(|&point| to_screen(point))
+        .collect();
     let mut curve = Vec::new();
     if points.len() >= 2 {
         for index in 0..points.len() - 1 {
@@ -905,26 +1035,34 @@ fn draw_eq_curve(ui: &mut Ui, eq: &mut EqUi) {
         curve.push(points[points.len() - 1]);
     }
     if eq.enabled {
-        painter.add(egui::Shape::line(curve, Stroke::new(2.0, ACCENT)));
+        painter.add(egui::Shape::line(curve, Stroke::new(2.0, accent())));
     } else {
-        painter.add(egui::Shape::line(curve, Stroke::new(2.0, BORDER_BRIGHT)));
+        painter.add(egui::Shape::line(curve, Stroke::new(2.0, border_bright())));
     }
     for point in &points {
-        painter.circle_filled(*point, 5.0, if eq.enabled { ACCENT } else { BORDER_BRIGHT });
+        painter.circle_filled(
+            *point,
+            5.0,
+            if eq.enabled {
+                accent()
+            } else {
+                border_bright()
+            },
+        );
     }
     ui.label(
         egui::RichText::new(
             "Gain en dB · clic dans le graphe pour ajouter un point · clic droit sur un point pour le supprimer",
         )
         .size(10.0)
-        .color(TEXT_SECONDARY),
+        .color(text_secondary()),
     );
 }
 
 fn draw_eq_bands(ui: &mut Ui, eq: &mut EqUi) {
     egui::Frame::none()
-        .fill(BG_LIST)
-        .stroke(Stroke::new(1.0, BORDER))
+        .fill(bg_list())
+        .stroke(Stroke::new(1.0, border()))
         .rounding(6.0)
         .inner_margin(egui::Margin::symmetric(12.0, 10.0))
         .show(ui, |ui| {
@@ -939,7 +1077,8 @@ fn draw_eq_bands(ui: &mut Ui, eq: &mut EqUi) {
                         |ui| {
                             ui.spacing_mut().item_spacing.y = 4.0;
                             let mut gain = eq.gains[index];
-                            let response = style::slider_v(ui, &mut gain, -12.0..=12.0, 180.0, ACCENT);
+                            let response =
+                                style::slider_v(ui, &mut gain, -12.0..=12.0, 180.0, accent());
                             if response.changed() {
                                 eq.gains[index] = (gain * 2.0).round() / 2.0;
                             }
@@ -952,7 +1091,7 @@ fn draw_eq_bands(ui: &mut Ui, eq: &mut EqUi) {
                             } else {
                                 format!("{}", *frequency as i32)
                             };
-                            ui.label(egui::RichText::new(label).size(10.0).color(TEXT_MUTED));
+                            ui.label(egui::RichText::new(label).size(10.0).color(text_muted()));
                         },
                     );
                 }
@@ -961,33 +1100,33 @@ fn draw_eq_bands(ui: &mut Ui, eq: &mut EqUi) {
     ui.label(
         egui::RichText::new("Gain en dB · double-clic sur un curseur pour le remettre à 0")
             .size(10.0)
-            .color(TEXT_SECONDARY),
+            .color(text_secondary()),
     );
 }
 
 fn paint_rotation_view(ui: &Ui, rect: Rect, rotation: &RotationUi) {
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, BG);
+    painter.rect_filled(rect, 0.0, bg());
     if !rotation.enabled {
         painter.text(
             rect.center(),
             egui::Align2::CENTER_CENTER,
             "ROTATION\nDÉSACTIVÉE",
             FontId::proportional(13.0),
-            BORDER_BRIGHT,
+            border_bright(),
         );
         return;
     }
     let center = rect.center();
     let radius = rect.width().min(rect.height()) * 0.5 - 20.0;
     painter.circle_filled(center, radius, Color32::from_rgb(0x1a, 0x15, 0x08));
-    painter.circle_stroke(center, radius, Stroke::new(1.0, BORDER));
+    painter.circle_stroke(center, radius, Stroke::new(1.0, border()));
     painter.add(egui::Shape::dashed_line(
         &[
             pos2(center.x - radius, center.y),
             pos2(center.x + radius, center.y),
         ],
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, border()),
         4.0,
         3.0,
     ));
@@ -996,7 +1135,7 @@ fn paint_rotation_view(ui: &Ui, rect: Rect, rotation: &RotationUi) {
             pos2(center.x, center.y - radius),
             pos2(center.x, center.y + radius),
         ],
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, border()),
         4.0,
         3.0,
     ));
@@ -1017,15 +1156,23 @@ fn paint_rotation_view(ui: &Ui, rect: Rect, rotation: &RotationUi) {
         painter.circle_filled(position, 5.0, color);
     };
     let angle_left = -rotation.orbit;
-    halo(angle_left, ACCENT);
-    halo(angle_left + std::f32::consts::PI * rotation.angle, CH_SURROUND);
-    for (label, degrees) in [("FL", 135.0_f32), ("FR", 45.0), ("SR", 315.0), ("SL", 225.0)] {
+    halo(angle_left, accent());
+    halo(
+        angle_left + std::f32::consts::PI * rotation.angle,
+        CH_SURROUND,
+    );
+    for (label, degrees) in [
+        ("FL", 135.0_f32),
+        ("FR", 45.0),
+        ("SR", 315.0),
+        ("SL", 225.0),
+    ] {
         let radians = degrees.to_radians();
         let speaker = pos2(
             center.x + radius * radians.cos(),
             center.y - radius * radians.sin(),
         );
-        painter.circle_filled(speaker, 10.0, BORDER_BRIGHT);
+        painter.circle_filled(speaker, 10.0, border_bright());
         painter.text(
             pos2(
                 center.x + (radius + 14.0) * radians.cos(),
@@ -1034,20 +1181,20 @@ fn paint_rotation_view(ui: &Ui, rect: Rect, rotation: &RotationUi) {
             egui::Align2::CENTER_CENTER,
             label,
             style::bold_font(10.0),
-            ACCENT,
+            accent(),
         );
     }
-    painter.circle_filled(center, 4.0, BORDER_BRIGHT);
+    painter.circle_filled(center, 4.0, border_bright());
 }
 
 fn paint_wow_flutter(ui: &mut Ui, vinyl: &VinylUi) {
     let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 70.0), Sense::hover());
     let painter = ui.painter();
-    painter.rect_filled(rect, 0.0, BG_LIST);
+    painter.rect_filled(rect, 0.0, bg_list());
     let y_center = rect.center().y;
     painter.add(egui::Shape::dashed_line(
         &[pos2(rect.left(), y_center), pos2(rect.right(), y_center)],
-        Stroke::new(1.0, BORDER),
+        Stroke::new(1.0, border()),
         4.0,
         3.0,
     ));
@@ -1057,7 +1204,7 @@ fn paint_wow_flutter(ui: &mut Ui, vinyl: &VinylUi) {
         egui::Align2::LEFT_CENTER,
         format!("{last:.4}x"),
         FontId::monospace(10.0),
-        TEXT_SECONDARY,
+        text_secondary(),
     );
     if !vinyl.enabled {
         painter.text(
@@ -1065,7 +1212,7 @@ fn paint_wow_flutter(ui: &mut Ui, vinyl: &VinylUi) {
             egui::Align2::CENTER_CENTER,
             "désactivé",
             FontId::proportional(12.0),
-            BORDER_BRIGHT,
+            border_bright(),
         );
         return;
     }
@@ -1079,12 +1226,13 @@ fn paint_wow_flutter(ui: &mut Ui, vinyl: &VinylUi) {
         .map(|(index, value)| {
             pos2(
                 rect.left() + index as f32 * rect.width() / count as f32,
-                (y_center - (value - vinyl.speed) * scale).clamp(rect.top() + 2.0, rect.bottom() - 2.0),
+                (y_center - (value - vinyl.speed) * scale)
+                    .clamp(rect.top() + 2.0, rect.bottom() - 2.0),
             )
         })
         .collect();
     if let Some(&last_point) = points.last() {
-        painter.add(egui::Shape::line(points, Stroke::new(1.5, ACCENT)));
-        painter.circle_filled(last_point, 3.0, ACCENT);
+        painter.add(egui::Shape::line(points, Stroke::new(1.5, accent())));
+        painter.circle_filled(last_point, 3.0, accent());
     }
 }

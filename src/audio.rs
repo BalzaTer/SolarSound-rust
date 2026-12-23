@@ -89,6 +89,76 @@ impl Default for SpatialConfig {
 }
 
 impl SpatialConfig {
+    /// Lit la configuration enregistrée dans la session (mêmes clés que la
+    /// version Python). Une clé absente garde sa valeur par défaut, une valeur
+    /// hors limites est ramenée dans les limites acceptées par le moteur.
+    pub fn from_session_json(value: &serde_json::Value) -> Self {
+        let default = Self::default();
+        let float = |key: &str, fallback: f32, min: f32, max: f32| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_f64)
+                .map_or(fallback, |number| (number as f32).clamp(min, max))
+        };
+        let flag = |key: &str, fallback: bool| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(fallback)
+        };
+        Self {
+            gain_fl: float("gain_fl", default.gain_fl, 0.0, 2.0),
+            gain_fr: float("gain_fr", default.gain_fr, 0.0, 2.0),
+            gain_c: float("gain_c", default.gain_c, 0.0, 2.0),
+            gain_lfe: float("gain_lfe", default.gain_lfe, 0.0, 2.0),
+            gain_sl: float("gain_sl", default.gain_sl, 0.0, 2.0),
+            gain_sr: float("gain_sr", default.gain_sr, 0.0, 2.0),
+            double_front_to_surround: flag(
+                "double_front_to_surround",
+                default.double_front_to_surround,
+            ),
+            surround_blend: float("surround_blend", default.surround_blend, 0.0, 1.0),
+            phase_to_surround: flag("phase_to_surround", default.phase_to_surround),
+            phase_rear_blend: float("phase_rear_blend", default.phase_rear_blend, 0.0, 1.0),
+            mix_to_lfe: flag("mix_to_lfe", default.mix_to_lfe),
+            lfe_low_pass_hz: float("lfe_low_pass_hz", default.lfe_low_pass_hz, 20.0, 500.0),
+            lfe_gain: float("lfe_gain", default.lfe_gain, 0.0, 2.0),
+            master_volume: float("master_volume", default.master_volume, 0.0, 2.0),
+            stereo_separation: float("stereo_separation", default.stereo_separation, 0.0, 1.0),
+            mix_mono: flag("mix_mono", default.mix_mono),
+            invert_stereo: flag("invert_stereo", default.invert_stereo),
+            rotation_enabled: flag("rotation_enabled", default.rotation_enabled),
+            rotation_speed: float("rotation_speed", default.rotation_speed, 0.0, 10.0),
+            rotation_spread: float("rotation_spread", default.rotation_spread, 0.0, 1.0),
+        }
+    }
+
+    /// Format de la session (mêmes clés que la version Python).
+    pub fn to_session_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "gain_fl": self.gain_fl,
+            "gain_fr": self.gain_fr,
+            "gain_c": self.gain_c,
+            "gain_lfe": self.gain_lfe,
+            "gain_sl": self.gain_sl,
+            "gain_sr": self.gain_sr,
+            "double_front_to_surround": self.double_front_to_surround,
+            "surround_blend": self.surround_blend,
+            "phase_to_surround": self.phase_to_surround,
+            "phase_rear_blend": self.phase_rear_blend,
+            "mix_to_lfe": self.mix_to_lfe,
+            "lfe_low_pass_hz": self.lfe_low_pass_hz,
+            "lfe_gain": self.lfe_gain,
+            "master_volume": self.master_volume,
+            "rotation_enabled": self.rotation_enabled,
+            "rotation_speed": self.rotation_speed,
+            "rotation_spread": self.rotation_spread,
+            "stereo_separation": self.stereo_separation,
+            "mix_mono": self.mix_mono,
+            "invert_stereo": self.invert_stereo,
+        })
+    }
+
     fn validate(&self) -> io::Result<()> {
         let gains = [
             self.gain_fl,
@@ -641,7 +711,7 @@ impl AudioEngine {
         position: Duration,
         initially_paused: bool,
     ) -> AudioResult<()> {
-        let mut decoder = prepare_audio_file(path)?;
+        let mut decoder = prepare_audio_file_at(path, position)?;
         if !matches!(decoder.channels, 1 | 2 | 6) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
@@ -656,7 +726,7 @@ impl AudioEngine {
         let position = decoder.duration.map_or(position, |duration| {
             position.min(duration.saturating_sub(Duration::from_nanos(1)))
         });
-        if !position.is_zero() {
+        if !position.is_zero() && !decoder.positioned {
             seek_prepared_decoder(&mut decoder, position)?;
         }
         let duration = decoder.duration;
@@ -669,31 +739,56 @@ impl AudioEngine {
                 "aucun périphérique de sortie audio",
             )
         })?;
-        let (config, sample_format) =
-            output_config(&device, decoder.channels, decoder.sample_rate)?;
-        if config.channels == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "le périphérique audio ne déclare aucun canal de sortie",
-            )
-            .into());
+        // On essaie les configurations dans l'ordre et on garde la première que
+        // le périphérique accepte réellement (Windows peut en annoncer qu'il
+        // refuse ensuite d'ouvrir, avec l'erreur « Paramètre incorrect »).
+        let mut opened = None;
+        let mut last_error: Option<Box<dyn std::error::Error + Send + Sync>> = None;
+        for (config, sample_format) in
+            output_candidates(&device, decoder.channels, decoder.sample_rate)?
+        {
+            if config.channels == 0 {
+                continue;
+            }
+            let (producer, consumer) = RingBuffer::new(AUDIO_BUFFER_FRAMES);
+            let initial_frame = position_to_output_frame(position, config.sample_rate);
+            let playback = Arc::new(PlaybackState::new(initial_frame, initially_paused));
+            let (error_sender, error_receiver) = mpsc::channel();
+            match build_stream_for_format(
+                &device,
+                &config,
+                sample_format,
+                consumer,
+                Arc::clone(&playback),
+                Arc::clone(&self.visual_tap),
+                error_sender.clone(),
+            ) {
+                Ok(stream) => {
+                    opened = Some((
+                        config,
+                        producer,
+                        playback,
+                        error_sender,
+                        error_receiver,
+                        stream,
+                    ));
+                    break;
+                }
+                Err(error) => last_error = Some(error),
+            }
         }
-
+        let Some((config, producer, playback, error_sender, error_receiver, stream)) = opened
+        else {
+            return Err(last_error.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "le périphérique audio ne déclare aucun canal de sortie",
+                )
+                .into()
+            }));
+        };
         self.visual_tap.reset(config.sample_rate);
-        let (producer, consumer) = RingBuffer::new(AUDIO_BUFFER_FRAMES);
-        let initial_frame = position_to_output_frame(position, config.sample_rate);
-        let playback = Arc::new(PlaybackState::new(initial_frame, initially_paused));
         let stop_decoder = Arc::new(AtomicBool::new(false));
-        let (error_sender, error_receiver) = mpsc::channel();
-        let stream = build_stream_for_format(
-            &device,
-            &config,
-            sample_format,
-            consumer,
-            Arc::clone(&playback),
-            Arc::clone(&self.visual_tap),
-            error_sender.clone(),
-        )?;
         let worker_playback = Arc::clone(&playback);
         let worker_stop = Arc::clone(&stop_decoder);
         let worker_spatial_config = Arc::clone(&self.spatial_config);
@@ -858,28 +953,38 @@ impl Drop for AudioEngine {
     }
 }
 
-fn output_config(
+/// Configurations de sortie à essayer, dans l'ordre de préférence.
+///
+/// - Fichier 5.1 : une sortie 6 canaux si le périphérique en propose une.
+/// - Sinon la configuration **par défaut du périphérique** : c'est elle qui suit
+///   le réglage de Windows (Paramètres > Son > Format). Avec des enceintes
+///   réglées en 5.1 elle a 6 canaux, et le mixage 5.1 (surrounds, caisson)
+///   joue alors aussi pour un fichier stéréo ; réglées en stéréo, le mixage est
+///   replié sur deux canaux.
+fn output_candidates(
     device: &cpal::Device,
     source_channels: u16,
     source_rate: u32,
-) -> AudioResult<(cpal::StreamConfig, SampleFormat)> {
+) -> AudioResult<Vec<(cpal::StreamConfig, SampleFormat)>> {
+    let mut candidates = Vec::new();
     if source_channels == 6 {
-        let mut supported_configs = device.supported_output_configs()?;
-        if let Some(config_range) = supported_configs.find(|range| range.channels() == 6) {
-            let rate = source_rate.clamp(
-                config_range.min_sample_rate(),
-                config_range.max_sample_rate(),
-            );
-            if let Some(config) = config_range.try_with_sample_rate(rate) {
-                let sample_format = config.sample_format();
-                return Ok((config.into(), sample_format));
+        if let Ok(mut supported_configs) = device.supported_output_configs() {
+            if let Some(config_range) = supported_configs.find(|range| range.channels() == 6) {
+                let rate = source_rate.clamp(
+                    config_range.min_sample_rate(),
+                    config_range.max_sample_rate(),
+                );
+                if let Some(config) = config_range.try_with_sample_rate(rate) {
+                    let sample_format = config.sample_format();
+                    candidates.push((config.into(), sample_format));
+                }
             }
         }
     }
-
     let config = device.default_output_config()?;
     let sample_format = config.sample_format();
-    Ok((config.into(), sample_format))
+    candidates.push((config.into(), sample_format));
+    Ok(candidates)
 }
 
 #[cfg(test)]
@@ -888,6 +993,24 @@ pub fn decode_audio_file(path: &Path) -> AudioResult<DecodedAudio> {
 }
 
 fn prepare_audio_file(path: &Path) -> AudioResult<PreparedDecoder> {
+    prepare_audio_file_at(path, Duration::ZERO)
+}
+
+/// Comme `prepare_audio_file`, mais pour une vidéo le son est décodé par ffmpeg
+/// **à partir de `position`** (le flux n'est pas déplaçable) : le décodeur est
+/// alors déjà positionné (`positioned`) et ne doit pas être déplacé de nouveau.
+fn prepare_audio_file_at(path: &Path, position: Duration) -> AudioResult<PreparedDecoder> {
+    if crate::video::is_video_path(path) {
+        let audio = crate::video::open_audio(path, position, crate::video::audio_speed())?;
+        let mut hint = Hint::new();
+        hint.with_extension("wav");
+        let mut prepared = prepare_audio_source(Box::new(audio), &hint)?;
+        prepared.positioned = true;
+        // La durée annoncée par l'en-tête du flux n'a pas de sens : l'interface
+        // connaît celle de la vidéo.
+        prepared.duration = None;
+        return Ok(prepared);
+    }
     if let Some((drive, track)) = cd::parse_cd_path(path) {
         // Piste de CD : exposée comme un fichier WAV (voir `cd.rs`).
         let mut hint = Hint::new();
@@ -916,6 +1039,8 @@ struct PreparedDecoder {
     duration: Option<Duration>,
     time_base: TimeBase,
     seek_target_ts: Option<u64>,
+    /// Source déjà placée à la position demandée (son d'une vidéo).
+    positioned: bool,
 }
 
 fn prepare_audio_source(source: Box<dyn MediaSource>, hint: &Hint) -> AudioResult<PreparedDecoder> {
@@ -970,6 +1095,7 @@ fn prepare_audio_source(source: Box<dyn MediaSource>, hint: &Hint) -> AudioResul
         duration,
         time_base,
         seek_target_ts: None,
+        positioned: false,
     })
 }
 
@@ -2000,6 +2126,95 @@ mod tests {
         // segment 0 : sqrt(100/200)=0.707 ; segment 1 : sqrt(500/200)=1.58 (max)
         assert!((levels[1] - 1.0).abs() < 1e-6);
         assert!((levels[0] - (0.5_f32).sqrt() / 2.5_f32.sqrt()).abs() < 1e-4);
+    }
+
+    #[test]
+    fn video_audio_is_decoded_through_ffmpeg_from_the_requested_position() {
+        if crate::video::FfmpegTools::locate().is_none() {
+            eprintln!("ffmpeg absent : test ignoré");
+            return;
+        }
+        let path =
+            std::env::temp_dir().join(format!("solarsound-engine-{}.mp4", std::process::id()));
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=64x64:rate=10:duration=3",
+            ])
+            .args([
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=3",
+                "-c:a",
+                "aac",
+                "-c:v",
+                "libx264",
+                "-shortest",
+            ])
+            .arg(&path)
+            .status()
+            .map(|status| status.success())
+            .unwrap_or(false);
+        if !made {
+            return;
+        }
+        let from_start = super::decode_audio_file(&path).expect("décodage");
+        let prepared =
+            super::prepare_audio_file_at(&path, Duration::from_secs(1)).expect("préparation");
+        let _ = std::fs::remove_file(&path);
+        assert!(prepared.positioned);
+        assert_eq!((prepared.channels, prepared.sample_rate), (2, 48_000));
+        assert!(prepared.duration.is_none());
+        let seconds = from_start.samples.len() as f64 / 2.0 / 48_000.0;
+        assert!((seconds - 3.0).abs() < 0.2, "{seconds} s décodées");
+    }
+
+    #[test]
+    fn spatial_config_round_trips_through_the_session_json() {
+        let config = SpatialConfig {
+            gain_fl: 0.5,
+            gain_c: 1.5,
+            double_front_to_surround: false,
+            phase_to_surround: true,
+            lfe_low_pass_hz: 120.0,
+            mix_mono: true,
+            rotation_enabled: true,
+            rotation_speed: 0.75,
+            ..SpatialConfig::default()
+        };
+        let restored = SpatialConfig::from_session_json(&config.to_session_json());
+        assert_eq!(restored, config);
+    }
+
+    #[test]
+    fn spatial_config_from_session_uses_defaults_and_limits() {
+        // Session vide (objet `{}` par défaut) : configuration par défaut.
+        assert_eq!(
+            SpatialConfig::from_session_json(&serde_json::json!({})),
+            SpatialConfig::default()
+        );
+        assert_eq!(
+            SpatialConfig::from_session_json(&serde_json::json!(null)),
+            SpatialConfig::default()
+        );
+        // Valeurs hors limites ramenées dans les limites, mauvais types ignorés.
+        let config = SpatialConfig::from_session_json(&serde_json::json!({
+            "gain_fl": 9.0,
+            "surround_blend": -3.0,
+            "lfe_low_pass_hz": 0.0,
+            "mix_to_lfe": "oui",
+        }));
+        assert_eq!(config.gain_fl, 2.0);
+        assert_eq!(config.surround_blend, 0.0);
+        assert_eq!(config.lfe_low_pass_hz, 20.0);
+        assert!(config.mix_to_lfe);
+        assert!(config.validate().is_ok());
     }
 
     #[test]

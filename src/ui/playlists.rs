@@ -17,7 +17,8 @@ use eframe::egui::{
     Rect, Response, Sense, Stroke, TextureHandle, Ui,
 };
 
-use super::style::{bold, bold_font, ACCENT_HOVER};
+use super::accent_hover;
+use super::style::{bold, bold_font};
 use super::*;
 
 const HINT: Color32 = Color32::from_rgb(0x7a, 0x6a, 0x48);
@@ -35,31 +36,10 @@ macro_rules! icon {
     };
 }
 type IconSource = (&'static str, &'static [u8]);
-type IconCache = HashMap<&'static str, Arc<[u8]>>;
 
-/// Équivalent de `_tinted_icon` (mode `SourceIn` de Qt) : les SVG sont déjà
-/// colorés, et le `tint` d'egui MULTIPLIE les couleurs. On les passe donc en
-/// blanc une fois pour toutes, puis `tint` donne exactement la couleur voulue.
+/// Équivalent de `_tinted_icon` (mode `SourceIn` de Qt) : voir `super::svg_image`.
 fn tinted((name, bytes): IconSource, size: f32, color: Color32) -> egui::Image<'static> {
-    static WHITE: OnceLock<std::sync::Mutex<IconCache>> = OnceLock::new();
-    let mut cache = WHITE
-        .get_or_init(Default::default)
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let data = cache.entry(name).or_insert_with(|| {
-        let text = String::from_utf8_lossy(bytes)
-            .replace("#f5a623", "#ffffff")
-            .replace("#1e1a12", "#ffffff");
-        Arc::from(text.into_bytes())
-    });
-    egui::Image::from_bytes(
-        // La taille fait partie de l'adresse : egui 0.29 met la texture en cache
-        // par adresse seule, et agrandirait sinon une version 18 px (flou).
-        format!("bytes://white-{size}-{name}"),
-        egui::load::Bytes::Shared(Arc::clone(data)),
-    )
-    .fit_to_exact_size(vec2(size, size))
-    .tint(color)
+    super::svg_image(name, bytes, size, color)
 }
 
 fn mood_icon(mood: &str) -> IconSource {
@@ -365,7 +345,9 @@ fn qt_button(
     } else {
         FontId::proportional(13.0)
     };
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, TEXT);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_primary());
     let icon_space = if icon.is_some() { 24.0 } else { 0.0 };
     let width = width.unwrap_or(galley.size().x + icon_space + 30.0);
     let sense = if enabled {
@@ -377,15 +359,15 @@ fn qt_button(
     let hovered = enabled && response.hovered();
     let pressed = enabled && response.is_pointer_button_down_on();
     let (fill, border, text) = if !enabled {
-        (BG, BG_SECONDARY, BORDER_BRIGHT)
+        (bg(), bg_secondary(), border_bright())
     } else if pressed {
-        (ACCENT, ACCENT, BG)
+        (accent(), accent(), bg())
     } else if checked {
-        (ACCENT_DARK, ACCENT, BG)
+        (accent_dark(), accent(), bg())
     } else if hovered {
-        (BORDER, ACCENT, ACCENT)
+        (border(), accent(), accent())
     } else {
-        (BG_SECONDARY, BORDER_BRIGHT, TEXT)
+        (bg_secondary(), border_bright(), text_primary())
     };
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     painter.rect_filled(rect, 6.0, fill);
@@ -394,11 +376,11 @@ fn qt_button(
     let left = rect.center().x - (galley.size().x + icon_space) * 0.5;
     if let Some(icon) = icon {
         let color = if !enabled {
-            BORDER_BRIGHT
+            border_bright()
         } else if checked || pressed {
-            BG
+            bg()
         } else {
-            ACCENT
+            accent()
         };
         let icon_rect = Rect::from_min_size(pos2(left, rect.center().y - 9.0), vec2(18.0, 18.0));
         tinted(icon, 18.0, color).paint_at(ui, icon_rect);
@@ -415,9 +397,9 @@ fn qt_button(
 fn qt_scrollbar(ui: &mut Ui) {
     ui.spacing_mut().scroll.foreground_color = false;
     let widgets = &mut ui.visuals_mut().widgets;
-    widgets.inactive.bg_fill = BORDER_BRIGHT;
-    widgets.hovered.bg_fill = ACCENT;
-    widgets.active.bg_fill = ACCENT;
+    widgets.inactive.bg_fill = border_bright();
+    widgets.hovered.bg_fill = accent();
+    widgets.active.bg_fill = accent();
 }
 
 /// Texte sur une seule ligne, coupé par « … ».
@@ -445,9 +427,9 @@ fn paint_cover(ui: &Ui, rect: Rect, texture: Option<&TextureHandle>) {
 
 fn row_fill(ui: &Ui, rect: Rect, selected: bool, hovered: bool) {
     if selected {
-        ui.painter().rect_filled(rect, 3.0, HIGHLIGHT_BG);
+        ui.painter().rect_filled(rect, 3.0, highlight_bg());
     } else if hovered {
-        ui.painter().rect_filled(rect, 3.0, BG_SECONDARY);
+        ui.painter().rect_filled(rect, 3.0, bg_secondary());
     }
 }
 
@@ -552,7 +534,7 @@ fn modal(context: &egui::Context, title: &str, width: f32, add: impl FnOnce(&mut
             ui.painter()
                 .rect_filled(screen, 0.0, Color32::from_black_alpha(150));
         });
-    egui::Window::new(bold(title, 14.0).color(ACCENT))
+    egui::Window::new(bold(title, 14.0).color(accent()))
         .id(Id::new("playlist-modal"))
         .collapsible(false)
         .resizable(false)
@@ -1306,7 +1288,7 @@ impl SolarSoundApp {
     fn paint_node_icon(&mut self, ui: &Ui, rect: Rect, node: &Node) {
         match node {
             Node::Folder(_) => {
-                tinted(icon!("dossier.svg"), rect.width(), ACCENT).paint_at(ui, rect)
+                tinted(icon!("dossier.svg"), rect.width(), accent()).paint_at(ui, rect)
             }
             // Hors écran : inutile de lancer la lecture de la pochette.
             Node::Playlist(id) if ui.is_rect_visible(rect) => {
@@ -1340,7 +1322,7 @@ impl SolarSoundApp {
             let into = matches!((&*dragged, node), (Node::Playlist(_), Node::Folder(_)));
             if into {
                 ui.painter()
-                    .rect_stroke(response.rect, 3.0, Stroke::new(1.0, ACCENT));
+                    .rect_stroke(response.rect, 3.0, Stroke::new(1.0, accent()));
             } else {
                 let y = if after {
                     response.rect.bottom()
@@ -1348,7 +1330,7 @@ impl SolarSoundApp {
                     response.rect.top()
                 };
                 ui.painter()
-                    .hline(response.rect.x_range(), y, Stroke::new(2.0, ACCENT));
+                    .hline(response.rect.x_range(), y, Stroke::new(2.0, accent()));
             }
         }
         if let Some(dragged) = response.dnd_release_payload::<Node>() {
@@ -1406,9 +1388,9 @@ impl SolarSoundApp {
                     };
                     let text_x = icon_rect.right() + 6.0;
                     let color = if selected.as_ref() == Some(&entry.node) {
-                        ACCENT
+                        accent()
                     } else {
-                        TEXT
+                        text_primary()
                     };
                     let at = pos2(text_x, rect.center().y);
                     elided(
@@ -1444,7 +1426,7 @@ impl SolarSoundApp {
                         };
                         ui.painter().add(egui::Shape::convex_polygon(
                             points,
-                            TEXT_SECONDARY,
+                            text_secondary(),
                             Stroke::NONE,
                         ));
                         if toggle.clicked() || response.double_clicked() {
@@ -1472,13 +1454,13 @@ impl SolarSoundApp {
             if up.on_hover_text("Remonter au dossier parent").clicked() {
                 actions.push(Action::Browse(None));
             }
-            ui.add(tinted(icon!("racine.svg"), 18.0, ACCENT));
+            ui.add(tinted(icon!("racine.svg"), 18.0, accent()));
             if let Some(folder) = browse
                 .as_ref()
                 .and_then(|id| self.custom_playlists.folders.iter().find(|f| &f.id == id))
             {
                 ui.label("›");
-                ui.add(tinted(icon!("dossier.svg"), 16.0, ACCENT));
+                ui.add(tinted(icon!("dossier.svg"), 16.0, accent()));
                 ui.label(&folder.name);
             }
         });
@@ -1497,15 +1479,22 @@ impl SolarSoundApp {
         if !icons {
             let (header, _) =
                 ui.allocate_exact_size(vec2(ui.available_width(), 24.0), Sense::hover());
-            ui.painter().rect_filled(header, 0.0, BG_SECONDARY);
+            ui.painter().rect_filled(header, 0.0, bg_secondary());
             for (x, label) in [(4.0, "Nom"), (type_x, "Type"), (count_x, "Pistes")] {
                 let at = pos2(header.left() + x, header.center().y);
-                elided(ui, at, 80.0, label, FontId::proportional(13.0), TEXT);
+                elided(
+                    ui,
+                    at,
+                    80.0,
+                    label,
+                    FontId::proportional(13.0),
+                    text_primary(),
+                );
                 if x > 4.0 {
                     ui.painter().vline(
                         at.x - 5.0,
                         header.y_range(),
-                        Stroke::new(1.0, BORDER_BRIGHT),
+                        Stroke::new(1.0, border_bright()),
                     );
                 }
             }
@@ -1531,7 +1520,11 @@ impl SolarSoundApp {
                             let (rect, response) = ui.allocate_exact_size(size, Sense::click());
                             let is_selected = selected.as_ref() == Some(&entry.node);
                             row_fill(ui, rect, is_selected, response.hovered());
-                            let color = if is_selected { ACCENT } else { TEXT };
+                            let color = if is_selected {
+                                accent()
+                            } else {
+                                text_primary()
+                            };
                             let font = FontId::proportional(13.0);
                             if icons {
                                 let icon_rect = Rect::from_min_size(
@@ -1616,7 +1609,7 @@ impl SolarSoundApp {
                     }
                     for mood in &playlist.moods {
                         if MOOD_NAMES.contains(&mood.as_str()) {
-                            ui.add(tinted(mood_icon(mood), 20.0, ACCENT));
+                            ui.add(tinted(mood_icon(mood), 20.0, accent()));
                         }
                         ui.label(mood);
                     }
@@ -1674,8 +1667,8 @@ impl SolarSoundApp {
         });
 
         egui::Frame::none()
-            .fill(BG_LIST)
-            .stroke(Stroke::new(1.0, BORDER))
+            .fill(bg_list())
+            .stroke(Stroke::new(1.0, border()))
             .rounding(8.0)
             .inner_margin(egui::Margin::same(2.0))
             .show(ui, |ui| {
@@ -1847,6 +1840,7 @@ impl SolarSoundApp {
                 };
                 let Some(files) = rfd::FileDialog::new()
                     .add_filter("Fichiers audio", &AUDIO_EXTENSIONS)
+                    .add_filter("Fichiers vidéo", &VIDEO_EXTENSIONS)
                     .pick_files()
                 else {
                     return;
@@ -1961,7 +1955,7 @@ impl SolarSoundApp {
                 } else {
                     egui::ProgressBar::new(done as f32 / total as f32).show_percentage()
                 };
-                ui.add(bar.fill(ACCENT_DARK));
+                ui.add(bar.fill(accent_dark()));
             });
             return;
         }
@@ -2234,12 +2228,12 @@ fn draw_track_row(
     row_fill(ui, rect, selected, response.hovered());
     if selected {
         let bar = Rect::from_min_size(rect.min, vec2(3.0, rect.height()));
-        ui.painter().rect_filled(bar, 0.0, ACCENT);
+        ui.painter().rect_filled(bar, 0.0, accent());
     }
     ui.painter().hline(
         rect.x_range(),
         rect.bottom(),
-        Stroke::new(1.0, BG_SECONDARY),
+        Stroke::new(1.0, bg_secondary()),
     );
     let title = if track.title.is_empty() {
         Path::new(&track.path)
@@ -2260,7 +2254,11 @@ fn draw_track_row(
     } else {
         "--:--".to_owned()
     };
-    let color = if selected { ACCENT_HOVER } else { TEXT };
+    let color = if selected {
+        accent_hover()
+    } else {
+        text_primary()
+    };
     let at = pos2(rect.left() + 12.0, rect.center().y);
     let text = format!("{title}{artist}   {duration}");
     elided(
@@ -2282,7 +2280,7 @@ fn draw_track_row(
     if response.dnd_hover_payload::<TrackDrag>().is_some() {
         let y = if after { rect.bottom() } else { rect.top() };
         ui.painter()
-            .hline(rect.x_range(), y, Stroke::new(2.0, ACCENT));
+            .hline(rect.x_range(), y, Stroke::new(2.0, accent()));
     }
     if let Some(from) = response.dnd_release_payload::<TrackDrag>() {
         // Position d'insertion, corrigée du « trou » laissé par la piste retirée.

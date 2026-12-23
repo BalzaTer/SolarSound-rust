@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
-use crate::audio::{AudioEngine, AudioResult, VisualTap};
+use crate::audio::{AudioEngine, AudioResult, SpatialConfig, VisualTap};
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -33,6 +33,7 @@ enum PlayerCommand {
     Stop,
     Seek(Duration),
     SetVolume(f32),
+    SetSpatial(SpatialConfig),
     Shutdown,
 }
 
@@ -49,6 +50,7 @@ trait PlaybackBackend {
     fn resume(&self);
     fn stop(&mut self) -> AudioResult<()>;
     fn set_volume(&self, volume: f32);
+    fn set_spatial_config(&self, config: SpatialConfig) -> AudioResult<()>;
     fn take_error(&self) -> Option<String>;
     fn position(&self) -> Option<Duration>;
     fn duration(&self) -> Option<Duration>;
@@ -75,6 +77,10 @@ impl PlaybackBackend for AudioEngine {
 
     fn set_volume(&self, volume: f32) {
         AudioEngine::set_volume(self, volume);
+    }
+
+    fn set_spatial_config(&self, config: SpatialConfig) -> AudioResult<()> {
+        AudioEngine::set_spatial_config(self, config)
     }
 
     fn take_error(&self) -> Option<String> {
@@ -141,6 +147,13 @@ impl PlayerController {
 
     pub fn set_volume(&self, volume: f32) -> io::Result<()> {
         self.send(PlayerCommand::SetVolume(volume))
+    }
+
+    /// Envoie au moteur la configuration 5.1 (gains par canal, doublement
+    /// avant → surround, phase, LFE, stéréo…). Elle s'applique immédiatement,
+    /// même pendant la lecture, et reste valable pour les pistes suivantes.
+    pub fn set_spatial_config(&self, config: SpatialConfig) -> io::Result<()> {
+        self.send(PlayerCommand::SetSpatial(config))
     }
 
     /// Derniers échantillons joués, pour l'animation solaire.
@@ -287,6 +300,16 @@ fn run_player<B: PlaybackBackend>(
                 };
                 engine.set_volume(volume);
             }
+            Ok(PlayerCommand::SetSpatial(config)) => {
+                if let Err(error) = engine.set_spatial_config(config) {
+                    if !emit(
+                        &events,
+                        PlayerEvent::Error(format!("configuration 5.1 refusée : {error}")),
+                    ) {
+                        break;
+                    }
+                }
+            }
             Ok(PlayerCommand::Shutdown) | Err(RecvTimeoutError::Disconnected) => {
                 if let Err(error) = engine.stop() {
                     eprintln!("erreur lors de l’arrêt du lecteur SolarSound : {error}");
@@ -334,7 +357,7 @@ mod tests {
     use super::{
         run_player, PlaybackBackend, PlaybackState, PlayerCommand, PlayerController, PlayerEvent,
     };
-    use crate::audio::AudioResult;
+    use crate::audio::{AudioResult, SpatialConfig};
     use std::io;
     use std::path::{Path, PathBuf};
     use std::sync::mpsc::{self, Receiver, TryRecvError};
@@ -375,6 +398,14 @@ mod tests {
 
         fn set_volume(&self, _volume: f32) {
             self.calls.lock().unwrap().push("volume");
+        }
+
+        fn set_spatial_config(&self, config: SpatialConfig) -> AudioResult<()> {
+            if config.gain_fl > 2.0 {
+                return Err(io::Error::other("gain hors limites").into());
+            }
+            self.calls.lock().unwrap().push("spatial");
+            Ok(())
         }
 
         fn take_error(&self) -> Option<String> {
@@ -498,6 +529,38 @@ mod tests {
         assert!(calls.contains(&"volume"));
         assert!(calls.contains(&"stop"));
         assert_eq!(*play_positions.lock().unwrap(), [Duration::from_secs(8)]);
+    }
+
+    #[test]
+    fn forwards_the_spatial_config_and_reports_refusals() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let backend = MockBackend {
+            calls: Arc::clone(&calls),
+            play_positions: Arc::new(Mutex::new(Vec::new())),
+            fail_to_play: false,
+            runtime_error: None,
+        };
+        let (command_sender, command_receiver) = mpsc::channel();
+        let (event_sender, event_receiver) = mpsc::channel();
+        let worker = thread::spawn(move || run_player(command_receiver, event_sender, backend));
+
+        // Acceptée même à l'arrêt : elle vaudra pour les pistes suivantes.
+        command_sender
+            .send(PlayerCommand::SetSpatial(SpatialConfig::default()))
+            .unwrap();
+        command_sender
+            .send(PlayerCommand::SetSpatial(SpatialConfig {
+                gain_fl: 3.0,
+                ..SpatialConfig::default()
+            }))
+            .unwrap();
+        match event_receiver.recv_timeout(Duration::from_secs(2)) {
+            Ok(PlayerEvent::Error(message)) => assert!(message.contains("5.1")),
+            other => panic!("évènement inattendu : {other:?}"),
+        }
+        command_sender.send(PlayerCommand::Shutdown).unwrap();
+        worker.join().unwrap();
+        assert_eq!(*calls.lock().unwrap(), ["spatial", "stop"]);
     }
 
     #[test]

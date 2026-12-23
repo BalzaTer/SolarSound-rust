@@ -3,14 +3,14 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
-use solarsound::audio::{analyze_timeline_levels, TimelineAnalysis};
+use solarsound::audio::{analyze_timeline_levels, SpatialConfig, TimelineAnalysis};
 use solarsound::cd;
 use solarsound::cd_metadata::{fetch_cover_art, fetch_release_by_toc, CdRelease};
 use solarsound::domain::{CustomPlaylist, PlaylistFolder, PlaylistLibrary, SessionState, Track};
@@ -21,24 +21,125 @@ use solarsound::persistence::{save_playlists, AppPersistence, LoadedAppState};
 use solarsound::player::{PlaybackState, PlayerController, PlayerEvent};
 use solarsound::spectrum::{SpectrumAnalyzer, WINDOW_SIZE};
 
+mod lyrics;
 mod panels;
 mod playlists;
 mod settings;
 mod style;
+mod video;
 
-const BG: egui::Color32 = egui::Color32::from_rgb(15, 13, 10);
-const BG_LIST: egui::Color32 = egui::Color32::from_rgb(12, 10, 7);
-const BG_SECONDARY: egui::Color32 = egui::Color32::from_rgb(30, 26, 18);
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(245, 166, 35);
-const TEXT: egui::Color32 = egui::Color32::from_rgb(232, 213, 160);
-const TEXT_SECONDARY: egui::Color32 = egui::Color32::from_rgb(160, 128, 96);
-const TEXT_MUTED: egui::Color32 = egui::Color32::from_rgb(90, 74, 40);
-const BORDER: egui::Color32 = egui::Color32::from_rgb(42, 36, 22);
-const BORDER_BRIGHT: egui::Color32 = egui::Color32::from_rgb(61, 52, 32);
-const ACCENT_DARK: egui::Color32 = egui::Color32::from_rgb(196, 125, 10);
-const HIGHLIGHT_BG: egui::Color32 = egui::Color32::from_rgb(42, 32, 8);
+// ── Palette du thème ──────────────────────────────────────────────────────
+// Les couleurs se changent à chaud (Paramètres > Couleurs) : ce sont donc des
+// fonctions qui lisent la palette courante, pas des constantes.
+
+/// Palette par défaut, dans l'ordre de `settings::COLOR_ROWS` : fond principal,
+/// fond secondaire, fond des listes, accent, accent foncé, texte, texte
+/// secondaire, texte atténué, bordures, bordures visibles, surbrillance, fond
+/// des boutons.
+const DEFAULT_PALETTE: [[u8; 3]; 12] = [
+    [15, 13, 10],
+    [30, 26, 18],
+    [12, 10, 7],
+    [245, 166, 35],
+    [196, 125, 10],
+    [232, 213, 160],
+    [160, 128, 96],
+    [90, 74, 40],
+    [42, 36, 22],
+    [61, 52, 32],
+    [42, 32, 8],
+    [30, 26, 18],
+];
+
+const fn pack_color(color: [u8; 3]) -> u32 {
+    ((color[0] as u32) << 16) | ((color[1] as u32) << 8) | color[2] as u32
+}
+
+static PALETTE: [AtomicU32; 12] = [
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[0])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[1])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[2])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[3])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[4])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[5])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[6])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[7])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[8])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[9])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[10])),
+    AtomicU32::new(pack_color(DEFAULT_PALETTE[11])),
+];
+
+fn palette_rgb(index: usize) -> [u8; 3] {
+    let packed = PALETTE[index].load(Ordering::Relaxed);
+    [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8]
+}
+
+fn palette_color(index: usize) -> egui::Color32 {
+    let [red, green, blue] = palette_rgb(index);
+    egui::Color32::from_rgb(red, green, blue)
+}
+
+fn current_palette() -> [[u8; 3]; 12] {
+    std::array::from_fn(palette_rgb)
+}
+
+fn set_palette(colors: &[[u8; 3]; 12]) {
+    for (slot, color) in PALETTE.iter().zip(colors) {
+        slot.store(pack_color(*color), Ordering::Relaxed);
+    }
+}
+
+fn bg() -> egui::Color32 {
+    palette_color(0)
+}
+fn bg_secondary() -> egui::Color32 {
+    palette_color(1)
+}
+fn bg_list() -> egui::Color32 {
+    palette_color(2)
+}
+fn accent() -> egui::Color32 {
+    palette_color(3)
+}
+fn accent_dark() -> egui::Color32 {
+    palette_color(4)
+}
+fn text_primary() -> egui::Color32 {
+    palette_color(5)
+}
+fn text_secondary() -> egui::Color32 {
+    palette_color(6)
+}
+fn text_muted() -> egui::Color32 {
+    palette_color(7)
+}
+fn border() -> egui::Color32 {
+    palette_color(8)
+}
+fn border_bright() -> egui::Color32 {
+    palette_color(9)
+}
+fn highlight_bg() -> egui::Color32 {
+    palette_color(10)
+}
+fn btn_bg() -> egui::Color32 {
+    palette_color(11)
+}
+
+/// Survol du bouton de lecture : l'accent éclairci (`accent.lighter(115)` côté
+/// Qt). Avec l'accent par défaut on garde la valeur exacte de la version Python.
+fn accent_hover() -> egui::Color32 {
+    let [red, green, blue] = palette_rgb(3);
+    if [red, green, blue] == DEFAULT_PALETTE[3] {
+        return egui::Color32::from_rgb(255, 190, 77);
+    }
+    let lighten = |channel: u8| (f32::from(channel) + (255.0 - f32::from(channel)) * 0.3) as u8;
+    egui::Color32::from_rgb(lighten(red), lighten(green), lighten(blue))
+}
+
 const MAX_VOLUME_GAIN: f32 = 1.25;
-const TABS: [(&str, &str, &[u8]); 8] = [
+const TABS: [(&str, &str, &[u8]); 9] = [
     (
         "Playlist",
         "playlist.svg",
@@ -79,6 +180,12 @@ const TABS: [(&str, &str, &[u8]); 8] = [
         "parametres.svg",
         include_bytes!("../assets/icons/parametres.svg"),
     ),
+    // Ajouté à la fin : les numéros d'onglet déjà enregistrés restent valables.
+    (
+        "Paroles",
+        "paroles.svg",
+        include_bytes!("../assets/icons/paroles.svg"),
+    ),
 ];
 const AUDIO_EXTENSIONS: [&str; 6] = ["wav", "aiff", "aif", "flac", "mp3", "ogg"];
 /// Nombre de segments d'intensité calculés par piste (comme la version Python).
@@ -111,6 +218,11 @@ const VIDEO_EXTENSIONS: [&str; 12] = [
     "mp4", "mkv", "avi", "mov", "wmv", "m4v", "flv", "webm", "ts", "m2ts", "mpg", "mpeg",
 ];
 
+const MEDIA_EXTENSIONS: [&str; 18] = [
+    "wav", "aiff", "aif", "flac", "mp3", "ogg",  // audio
+    "mp4", "mkv", "avi", "mov", "wmv", "m4v", "flv", "webm", "ts", "m2ts", "mpg", "mpeg",  // vidéo
+];
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MediaKind {
     Audio,
@@ -121,7 +233,6 @@ enum MediaKind {
 struct PlaylistPathAvailability {
     paths: Vec<PathBuf>,
     missing: usize,
-    videos: usize,
     unsupported: usize,
 }
 
@@ -422,7 +533,6 @@ fn available_playlist_paths(tracks: &[Track]) -> PlaylistPathAvailability {
     let mut availability = PlaylistPathAvailability {
         paths: Vec::new(),
         missing: 0,
-        videos: 0,
         unsupported: 0,
     };
     for track in tracks {
@@ -432,8 +542,7 @@ fn available_playlist_paths(tracks: &[Track]) -> PlaylistPathAvailability {
             continue;
         }
         match classify_media_file(&path) {
-            MediaKind::Audio => availability.paths.push(path),
-            MediaKind::Video => availability.videos += 1,
+            MediaKind::Audio | MediaKind::Video => availability.paths.push(path),
             MediaKind::Unsupported => availability.unsupported += 1,
         }
     }
@@ -441,6 +550,24 @@ fn available_playlist_paths(tracks: &[Track]) -> PlaylistPathAvailability {
 }
 
 fn read_track_from_audio_file(path: &Path) -> io::Result<Track> {
+    if classify_media_file(path) == MediaKind::Video {
+        // Pas de tags à lire : le titre est le nom du fichier.
+        let path_string = path.to_str().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "chemin de piste non représentable",
+            )
+        })?;
+        return Ok(Track {
+            path: path_string.to_owned(),
+            title: path
+                .file_stem()
+                .map(|stem| stem.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            file_size: Some(std::fs::metadata(path)?.len()),
+            ..Default::default()
+        });
+    }
     if classify_media_file(path) != MediaKind::Audio {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -473,9 +600,6 @@ fn playlist_availability_details(availability: &PlaylistPathAvailability) -> Str
     let mut details = Vec::new();
     if availability.missing > 0 {
         details.push(format!("{} fichier(s) absent(s)", availability.missing));
-    }
-    if availability.videos > 0 {
-        details.push(format!("{} vidéo(s) non lue(s)", availability.videos));
     }
     if availability.unsupported > 0 {
         details.push(format!(
@@ -1064,8 +1188,16 @@ pub struct SolarSoundApp {
     cd_picker: Option<Vec<char>>,
     /// Piste de CD en cours : son intensité vient des secteurs déjà lus.
     cd_levels_track: Option<(char, u8)>,
+    /// Dernière configuration 5.1 envoyée au moteur (voir `sync_spatial_config`).
+    last_spatial_sent: Option<SpatialConfig>,
     /// Recherche en ligne (MusicBrainz / CUETools) des métadonnées du CD ajouté.
     cd_metadata_events: Option<Receiver<CdMetadataEvent>>,
+    /// Vidéo en cours (onglet Vidéo) et réglages de lecture associés.
+    video: Option<video::VideoSession>,
+    video_speed: f32,
+    video_fullscreen: bool,
+    video_controls_until: Instant,
+    video_seek_drag: Option<f32>,
     last_cd_levels_refresh: Instant,
     selected_index: Option<usize>,
     current_index: Option<usize>,
@@ -1109,7 +1241,10 @@ pub struct SolarSoundApp {
     mode_indicator_override: Option<String>,
     panels: panels::PanelState,
     settings: settings::SettingsUi,
+    /// Polices actuellement installées dans egui (voir `sync_theme`).
+    applied_fonts: style::FontSettings,
     playlists_ui: playlists::PlaylistsUi,
+    lyrics: lyrics::LyricsUi,
     window_title: String,
 }
 
@@ -1298,14 +1433,18 @@ fn load_logo_image() -> io::Result<image::RgbaImage> {
 
 impl SolarSoundApp {
     pub fn new(context: &eframe::CreationContext<'_>, bootstrap: AppBootstrap) -> io::Result<Self> {
-        style::install_fonts(&context.egui_ctx);
-        style::apply_theme(&context.egui_ctx);
+        let font_settings = style::FontSettings::from_session(&bootstrap.session.font_cfg);
+        let session_for_theme = bootstrap.session.clone();
+        set_palette(&settings::colors_from_session(&session_for_theme.colors));
+        style::install_fonts(&context.egui_ctx, &font_settings);
+        style::apply_theme(&context.egui_ctx, &font_settings);
         egui_extras::install_image_loaders(&context.egui_ctx);
 
         let (playback_order, loop_mode) = playback_modes(&bootstrap.session);
         let player = PlayerController::new()?;
         let track_metadata_loader = TrackMetadataLoader::new()?;
         let volume = python_volume_to_gain(bootstrap.session.volume);
+        let spatial_config = SpatialConfig::from_session_json(&bootstrap.session.spatial_config);
         let playlist: Vec<PathBuf> = bootstrap
             .session
             .playlist_tracks
@@ -1355,7 +1494,13 @@ impl SolarSoundApp {
             measured_duration: None,
             cd_picker: None,
             cd_levels_track: None,
+            last_spatial_sent: None,
             cd_metadata_events: None,
+            video: None,
+            video_speed: 1.0,
+            video_fullscreen: false,
+            video_controls_until: Instant::now(),
+            video_seek_drag: None,
             last_cd_levels_refresh: Instant::now(),
             selected_index,
             current_index: None,
@@ -1397,9 +1542,11 @@ impl SolarSoundApp {
             spectrum_samples: vec![0.0; WINDOW_SIZE],
             visual_updated: None,
             mode_indicator_override: None,
-            panels: panels::PanelState::default(),
-            settings: settings::SettingsUi::default(),
+            panels: panels::PanelState::with_spatial(&spatial_config),
+            settings: settings::SettingsUi::from_session(&session_for_theme),
+            applied_fonts: font_settings.clone(),
             playlists_ui,
+            lyrics: lyrics::LyricsUi::default(),
             window_title: String::new(),
         };
         app.request_track_metadata(app.playlist.clone());
@@ -1409,7 +1556,47 @@ impl SolarSoundApp {
         if !app.library_folders.is_empty() {
             app.start_library_index_scan();
         }
+        // Lancé par le démarrage de Windows : on joue ce que l'utilisateur a choisi.
+        if solarsound::startup::launched_at_startup(std::env::args()) {
+            app.start_configured_playback();
+        }
         Ok(app)
+    }
+
+    /// Lecture automatique choisie dans Paramètres > Démarrage (humeur,
+    /// playlist, dossier de playlists ou dossier complet). Réservée au
+    /// lancement par Windows et à l'option « Lancer SolarSound au démarrage ».
+    fn start_configured_playback(&mut self) {
+        if !self.session.startup_enabled {
+            return;
+        }
+        let value = self.session.startup_value.clone();
+        if value.is_empty() {
+            return;
+        }
+        match self.session.startup_mode.as_str() {
+            "mood" => self.play_mood_mix(&value),
+            "playlist" => self.load_custom_playlist(&value),
+            "playlist_folder" => {
+                let tracks: Vec<Track> = self
+                    .custom_playlists
+                    .playlists
+                    .iter()
+                    .filter(|playlist| playlist.folder_id.as_deref() == Some(value.as_str()))
+                    .flat_map(|playlist| playlist.tracks.iter().cloned())
+                    .collect();
+                if !tracks.is_empty() {
+                    self.play_track_collection(&tracks, "Dossier de playlists");
+                }
+            }
+            "filesystem_folder" => {
+                let folder = PathBuf::from(&value);
+                if folder.is_dir() {
+                    self.start_folder_scan(folder);
+                }
+            }
+            _ => {}
+        }
     }
 
     fn mark_session_dirty(&mut self) {
@@ -1885,6 +2072,9 @@ impl SolarSoundApp {
                         continue;
                     }
                     self.playback_state = state;
+                    if matches!(state, PlaybackState::Stopped | PlaybackState::Finished) {
+                        self.video_playback_ended();
+                    }
                     if state == PlaybackState::Stopped {
                         self.position = Duration::ZERO;
                         if self.current_index.is_some() {
@@ -1907,6 +2097,8 @@ impl SolarSoundApp {
                     }
                 }
                 Ok(PlayerEvent::Position(position)) => {
+                    // Vidéo : position dans le film (le moteur audio avance en temps réel).
+                    let position = self.video_media_position(position);
                     self.position = self
                         .duration
                         .map_or(position, |duration| position.min(duration));
@@ -2010,7 +2202,9 @@ impl SolarSoundApp {
 
     fn open_file_dialog(&mut self) {
         if let Some(paths) = rfd::FileDialog::new()
+            .add_filter("Fichiers multimédia", &MEDIA_EXTENSIONS)
             .add_filter("Fichiers audio", &AUDIO_EXTENSIONS)
+            .add_filter("Fichiers vidéo", &VIDEO_EXTENSIONS)
             .pick_files()
         {
             self.add_files(paths);
@@ -2213,20 +2407,14 @@ impl SolarSoundApp {
         let Some(path) = self.playlist.get(index).cloned() else {
             return;
         };
-        match classify_media_file(&path) {
-            MediaKind::Audio => {}
-            MediaKind::Video => {
-                self.error_message = Some(
-                    "vidéo reconnue, mais le lecteur vidéo Rust n’est pas encore disponible"
-                        .to_owned(),
-                );
-                return;
-            }
+        let is_video = match classify_media_file(&path) {
+            MediaKind::Audio => false,
+            MediaKind::Video => true,
             MediaKind::Unsupported => {
-                self.error_message = Some("format audio non pris en charge".to_owned());
+                self.error_message = Some("format non pris en charge".to_owned());
                 return;
             }
-        }
+        };
         let start_position = if self.resume_position_pending && self.selected_index == Some(index) {
             self.position
         } else {
@@ -2243,6 +2431,15 @@ impl SolarSoundApp {
         self.duration = None;
         self.mark_session_dirty();
         self.error_message = None;
+        if is_video {
+            if let Err(message) = self.begin_video(&path, start_position) {
+                self.playback_state = PlaybackState::Stopped;
+                self.error_message = Some(message);
+                return;
+            }
+        } else {
+            self.video = None;
+        }
         match self.player.play_file_at(path.clone(), start_position) {
             Ok(()) => self.start_timeline_analysis(path),
             Err(error) => {
@@ -2258,6 +2455,13 @@ impl SolarSoundApp {
     fn start_timeline_analysis(&mut self, path: PathBuf) {
         if let Some(job) = self.timeline_job.take() {
             job.cancel.store(true, Ordering::Release);
+        }
+        if solarsound::video::is_video_path(&path) {
+            // Pas d'analyse d'intensité pour une vidéo (ffmpeg décoderait tout le
+            // film) ; la durée vient de la sonde ffmpeg.
+            self.timeline_levels.clear();
+            self.cd_levels_track = None;
+            return;
         }
         self.measured_duration = None;
         self.cd_levels_track = cd::parse_cd_path(&path);
@@ -2367,6 +2571,28 @@ impl SolarSoundApp {
         self.measured_duration = Some(measured);
         if self.duration.map_or(true, |duration| duration.is_zero()) {
             self.duration = Some(measured);
+        }
+    }
+
+    /// Garde le moteur audio aligné sur les onglets 5.1 et Rotation : dès que
+    /// la configuration affichée change (curseur, case à cocher…), elle est
+    /// envoyée au lecteur et enregistrée dans la session. Au premier passage,
+    /// elle applique la configuration restaurée au démarrage.
+    fn sync_spatial_config(&mut self) {
+        let config = self.panels.spatial_config();
+        if self.last_spatial_sent.as_ref() == Some(&config) {
+            return;
+        }
+        let first_sync = self.last_spatial_sent.is_none();
+        self.last_spatial_sent = Some(config.clone());
+        self.session.spatial_config = config.to_session_json();
+        if !first_sync {
+            self.mark_session_dirty();
+        }
+        if let Err(error) = self.player.set_spatial_config(config) {
+            self.error_message = Some(format!(
+                "impossible d’envoyer la configuration 5.1 au lecteur : {error}"
+            ));
         }
     }
 
@@ -2553,6 +2779,7 @@ impl SolarSoundApp {
         }
         self.playback_state = PlaybackState::Stopped;
         self.position = Duration::ZERO;
+        self.video_playback_ended();
         if self.current_index.is_some() {
             self.reset_persisted_position();
             self.mark_session_dirty();
@@ -2815,7 +3042,9 @@ impl SolarSoundApp {
                                         ui.separator();
                                     }
                                     ui.label(
-                                        egui::RichText::new(result.section).strong().color(ACCENT),
+                                        egui::RichText::new(result.section)
+                                            .strong()
+                                            .color(accent()),
                                     );
                                     active_section = Some(result.section);
                                 }
@@ -2902,11 +3131,11 @@ impl SolarSoundApp {
                     widget.bg_fill = egui::Color32::TRANSPARENT;
                     widget.bg_stroke = egui::Stroke::NONE;
                 }
-                visuals.widgets.hovered.weak_bg_fill = BG_SECONDARY;
+                visuals.widgets.hovered.weak_bg_fill = bg_secondary();
                 visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
-                visuals.widgets.open.weak_bg_fill = BG_SECONDARY;
+                visuals.widgets.open.weak_bg_fill = bg_secondary();
                 visuals.widgets.open.bg_stroke = egui::Stroke::NONE;
-                visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+                visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, accent());
             }
             ui.spacing_mut().item_spacing.x = 0.0;
             ui.spacing_mut().button_padding = egui::vec2(12.0, 6.0);
@@ -2975,7 +3204,7 @@ impl SolarSoundApp {
                         "icone.svg",
                         include_bytes!("../assets/icons/icone.svg"),
                         24.0,
-                        ACCENT,
+                        accent(),
                     ));
                     ui.vertical(|ui| {
                         ui.label("SolarSound — lecteur audio 5.1");
@@ -2987,10 +3216,10 @@ impl SolarSoundApp {
                 ui.add_space(8.0);
                 let focused = ui.memory(|memory| memory.has_focus(search_id));
                 let frame = egui::Frame::none()
-                    .fill(BG_SECONDARY)
+                    .fill(bg_secondary())
                     .stroke(egui::Stroke::new(
                         1.0_f32,
-                        if focused { ACCENT } else { BORDER_BRIGHT },
+                        if focused { accent() } else { border_bright() },
                     ))
                     .rounding(4.0)
                     .inner_margin(egui::Margin::symmetric(8.0, 3.0));
@@ -3021,7 +3250,7 @@ impl SolarSoundApp {
                             "loupe.svg",
                             include_bytes!("../assets/icons/loupe.svg"),
                             16.0,
-                            ACCENT,
+                            accent(),
                         ));
                         response
                     })
@@ -3054,14 +3283,14 @@ impl SolarSoundApp {
     fn draw_header(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            style::spaced_label(ui, "SOLAR", style::bold_font(26.0), ACCENT, 4.0);
-            style::spaced_label(ui, "SOUND", style::light_font(26.0), TEXT, 4.0);
+            style::spaced_label(ui, "SOLAR", style::bold_font(26.0), accent(), 4.0);
+            style::spaced_label(ui, "SOUND", style::light_font(26.0), text_primary(), 4.0);
             ui.add_space(4.0);
             style::spaced_label(
                 ui,
                 "LECTEUR 5.1",
                 egui::FontId::proportional(10.0),
-                TEXT_MUTED,
+                text_muted(),
                 6.0,
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -3069,11 +3298,11 @@ impl SolarSoundApp {
                     ui,
                     &self.mode_indicator_text(),
                     egui::FontId::proportional(11.0),
-                    TEXT_MUTED,
+                    text_muted(),
                     2.0,
                 );
                 let (dot, _) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
-                ui.painter().circle_filled(dot.center(), 5.0, TEXT_MUTED);
+                ui.painter().circle_filled(dot.center(), 5.0, text_muted());
             });
         });
     }
@@ -3126,9 +3355,9 @@ impl SolarSoundApp {
         );
 
         // Pochette : cadre 80×80 arrondi.
-        ui.painter().rect_filled(art_rect, 6.0, BG_SECONDARY);
+        ui.painter().rect_filled(art_rect, 6.0, bg_secondary());
         ui.painter()
-            .rect_stroke(art_rect, 6.0, egui::Stroke::new(1.0_f32, BORDER_BRIGHT));
+            .rect_stroke(art_rect, 6.0, egui::Stroke::new(1.0_f32, border_bright()));
         let cover_rect = art_rect.shrink(1.0);
         let cover_response = if let Some(texture) = &current_cover {
             ui.put(
@@ -3145,7 +3374,7 @@ impl SolarSoundApp {
                     "defaultcover.svg",
                     include_bytes!("../assets/icons/defaultcover.svg"),
                     cover_rect.width(),
-                    TEXT_MUTED,
+                    text_muted(),
                 ),
             )
         };
@@ -3156,12 +3385,12 @@ impl SolarSoundApp {
         // Titre / artiste / album.
         ui.allocate_new_ui(egui::UiBuilder::new().max_rect(info_rect), |ui| {
             ui.spacing_mut().item_spacing.y = 2.0;
-            ui.add(egui::Label::new(style::bold(title, 17.0).color(ACCENT)).truncate());
+            ui.add(egui::Label::new(style::bold(title, 17.0).color(accent())).truncate());
             ui.add(
                 egui::Label::new(
                     egui::RichText::new(current_artist)
                         .size(13.0)
-                        .color(TEXT_SECONDARY),
+                        .color(text_secondary()),
                 )
                 .truncate(),
             );
@@ -3169,7 +3398,7 @@ impl SolarSoundApp {
                 egui::Label::new(
                     egui::RichText::new(current_album)
                         .size(11.0)
-                        .color(TEXT_MUTED),
+                        .color(text_muted()),
                 )
                 .truncate(),
             );
@@ -3185,9 +3414,15 @@ impl SolarSoundApp {
                 .layout(egui::Layout::top_down(egui::Align::Center)),
             |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                style::spaced_label(ui, "VOL", egui::FontId::proportional(10.0), TEXT_MUTED, 2.0);
+                style::spaced_label(
+                    ui,
+                    "VOL",
+                    egui::FontId::proportional(10.0),
+                    text_muted(),
+                    2.0,
+                );
                 let mut volume_setting = gain_to_python_volume(self.volume) as f32;
-                if style::slider_v(ui, &mut volume_setting, 0.0..=125.0, 70.0, ACCENT).changed() {
+                if style::slider_v(ui, &mut volume_setting, 0.0..=125.0, 70.0, accent()).changed() {
                     self.volume = python_volume_to_gain(volume_setting.round() as i64);
                     self.mark_session_dirty();
                     if let Err(error) = self.player.set_volume(self.volume) {
@@ -3198,7 +3433,7 @@ impl SolarSoundApp {
                 ui.label(
                     egui::RichText::new(format!("{}%", volume_setting.round() as i64))
                         .size(10.0)
-                        .color(TEXT_SECONDARY),
+                        .color(text_secondary()),
                 );
             },
         );
@@ -3297,7 +3532,7 @@ impl SolarSoundApp {
             egui::Align2::LEFT_CENTER,
             format_clock(self.position),
             mono.clone(),
-            TEXT_SECONDARY,
+            text_secondary(),
         );
         ui.painter().text(
             duration_rect.right_center(),
@@ -3306,7 +3541,7 @@ impl SolarSoundApp {
                 .map(format_clock)
                 .unwrap_or_else(|| "0:00".to_owned()),
             mono,
-            TEXT_SECONDARY,
+            text_secondary(),
         );
 
         let seekable_duration = self.duration.filter(|duration| !duration.is_zero());
@@ -3367,6 +3602,7 @@ impl SolarSoundApp {
             self.session.player_position = position.as_secs_f64();
             self.position_owned = true;
             self.resume_position_pending = false;
+            self.restart_video_at(position);
             self.mark_session_dirty();
         }
     }
@@ -3438,7 +3674,7 @@ impl SolarSoundApp {
                 };
                 if mode_button(
                     ui,
-                    svg_image(loop_icon, loop_bytes, 18.0, ACCENT),
+                    svg_image(loop_icon, loop_bytes, 18.0, accent()),
                     true,
                     loop_tooltip,
                 )
@@ -3461,7 +3697,7 @@ impl SolarSoundApp {
                 };
                 if mode_button(
                     ui,
-                    svg_image(order_icon, order_bytes, 18.0, ACCENT),
+                    svg_image(order_icon, order_bytes, 18.0, accent()),
                     true,
                     order_tooltip,
                 )
@@ -3481,9 +3717,9 @@ impl SolarSoundApp {
                         current_is_favorite,
                         24.0,
                         if has_current_track {
-                            ACCENT
+                            accent()
                         } else {
-                            BORDER_BRIGHT
+                            border_bright()
                         },
                     ),
                     has_current_track,
@@ -3500,10 +3736,10 @@ impl SolarSoundApp {
                     ui,
                     transport_size,
                     18.0,
-                    BG_SECONDARY,
-                    BG_SECONDARY,
-                    BORDER,
-                    ACCENT,
+                    bg_secondary(),
+                    bg_secondary(),
+                    border(),
+                    accent(),
                     can_previous,
                 );
                 paint_icon_in(
@@ -3513,7 +3749,11 @@ impl SolarSoundApp {
                         "preview.svg",
                         include_bytes!("../assets/icons/preview.svg"),
                         24.0,
-                        if can_previous { ACCENT } else { BORDER_BRIGHT },
+                        if can_previous {
+                            accent()
+                        } else {
+                            border_bright()
+                        },
                     ),
                 );
                 if response.on_hover_text("Morceau précédent").clicked() {
@@ -3525,10 +3765,10 @@ impl SolarSoundApp {
                     ui,
                     transport_size,
                     18.0,
-                    BG_SECONDARY,
-                    BG_SECONDARY,
-                    BORDER,
-                    ACCENT,
+                    bg_secondary(),
+                    bg_secondary(),
+                    border(),
+                    accent(),
                     can_stop,
                 );
                 paint_icon_in(
@@ -3538,7 +3778,7 @@ impl SolarSoundApp {
                         "stop.svg",
                         include_bytes!("../assets/icons/stop.svg"),
                         24.0,
-                        if can_stop { ACCENT } else { BORDER_BRIGHT },
+                        if can_stop { accent() } else { border_bright() },
                     ),
                 );
                 if response.on_hover_text("Stop").clicked() {
@@ -3561,16 +3801,16 @@ impl SolarSoundApp {
                     ui,
                     egui::vec2(78.0, 62.0),
                     24.0,
-                    ACCENT,
-                    style::ACCENT_HOVER,
-                    ACCENT,
-                    style::ACCENT_HOVER,
+                    accent(),
+                    accent_hover(),
+                    accent(),
+                    accent_hover(),
                     can_play,
                 );
                 paint_icon_in(
                     ui,
                     rect,
-                    svg_image(play_filename, play_bytes, 24.0, BG_SECONDARY),
+                    svg_image(play_filename, play_bytes, 24.0, play_icon_color()),
                 );
                 if response.on_hover_text("Lecture / Pause").clicked() {
                     self.toggle_playback();
@@ -3581,10 +3821,10 @@ impl SolarSoundApp {
                     ui,
                     transport_size,
                     18.0,
-                    BG_SECONDARY,
-                    BG_SECONDARY,
-                    BORDER,
-                    ACCENT,
+                    bg_secondary(),
+                    bg_secondary(),
+                    border(),
+                    accent(),
                     can_next,
                 );
                 paint_icon_in(
@@ -3594,7 +3834,7 @@ impl SolarSoundApp {
                         "next.svg",
                         include_bytes!("../assets/icons/next.svg"),
                         24.0,
-                        if can_next { ACCENT } else { BORDER_BRIGHT },
+                        if can_next { accent() } else { border_bright() },
                     ),
                 );
                 if response.on_hover_text("Morceau suivant").clicked() {
@@ -3609,14 +3849,17 @@ impl SolarSoundApp {
             egui::pos2(row.right() - card_width, row.top()),
             egui::vec2(card_width, 62.0),
         );
-        ui.painter().rect_filled(preview_rect, 6.0, BG_LIST);
-        ui.painter()
-            .rect_stroke(preview_rect, 6.0, egui::Stroke::new(1.0_f32, BORDER_BRIGHT));
+        ui.painter().rect_filled(preview_rect, 6.0, bg_list());
+        ui.painter().rect_stroke(
+            preview_rect,
+            6.0,
+            egui::Stroke::new(1.0_f32, border_bright()),
+        );
         let cover_rect = egui::Rect::from_min_size(
             preview_rect.min + egui::vec2(8.0, 8.0),
             egui::vec2(46.0, 46.0),
         );
-        ui.painter().rect_filled(cover_rect, 0.0, BG_SECONDARY);
+        ui.painter().rect_filled(cover_rect, 0.0, bg_secondary());
         let cover_response = if let Some(texture) = &next_cover {
             ui.put(
                 cover_rect,
@@ -3631,7 +3874,7 @@ impl SolarSoundApp {
                     "defaultcover.svg",
                     include_bytes!("../assets/icons/defaultcover.svg"),
                     46.0,
-                    TEXT_MUTED,
+                    text_muted(),
                 ),
             )
         };
@@ -3648,21 +3891,21 @@ impl SolarSoundApp {
             egui::Align2::LEFT_CENTER,
             "Prochain :",
             egui::FontId::proportional(10.0),
-            ACCENT,
+            accent(),
         );
         clipped.text(
             egui::pos2(text_rect.left(), preview_rect.top() + 29.0),
             egui::Align2::LEFT_CENTER,
             &next_title,
             style::bold_font(12.0),
-            TEXT,
+            text_primary(),
         );
         clipped.text(
             egui::pos2(text_rect.left(), preview_rect.top() + 47.0),
             egui::Align2::LEFT_CENTER,
             &next_details,
             egui::FontId::proportional(10.0),
-            TEXT_SECONDARY,
+            text_secondary(),
         );
         ui.interact(
             preview_rect,
@@ -3683,10 +3926,7 @@ impl SolarSoundApp {
                 let response = style::paint_tab(
                     ui,
                     label,
-                    Some(egui::Image::from_bytes(
-                        format!("bytes://{icon_name}"),
-                        *icon_bytes,
-                    )),
+                    Some(white_image(icon_name, icon_bytes)),
                     selected,
                 );
                 if selected {
@@ -3705,8 +3945,8 @@ impl SolarSoundApp {
             se: 8.0,
         };
         egui::Frame::none()
-            .fill(BG)
-            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .fill(bg())
+            .stroke(egui::Stroke::new(1.0_f32, border()))
             .rounding(rounding)
             .inner_margin(egui::Margin::same(1.0))
             .show(ui, |ui| {
@@ -3722,7 +3962,7 @@ impl SolarSoundApp {
                     egui::pos2(tab.right() - 1.0, tab.bottom() + 1.0),
                 ),
                 0.0,
-                BG,
+                bg(),
             );
         }
     }
@@ -3732,7 +3972,7 @@ impl SolarSoundApp {
             ui.label(
                 egui::RichText::new(playback_state_label(self.playback_state))
                     .size(11.0)
-                    .color(TEXT_MUTED),
+                    .color(text_muted()),
             );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if let Some(scan) = &self.library_scan {
@@ -3852,7 +4092,11 @@ impl SolarSoundApp {
         ui.horizontal(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.add_space(8.0);
-                ui.label(egui::RichText::new(count_text).size(11.0).color(TEXT_MUTED));
+                ui.label(
+                    egui::RichText::new(count_text)
+                        .size(11.0)
+                        .color(text_muted()),
+                );
             });
         });
         let mut cancel_folder_scan = false;
@@ -3880,7 +4124,7 @@ impl SolarSoundApp {
             self.cancel_folder_scan();
         }
         if let Some(feedback) = &self.folder_scan_feedback {
-            ui.label(egui::RichText::new(feedback).color(TEXT_SECONDARY));
+            ui.label(egui::RichText::new(feedback).color(text_secondary()));
         }
         ui.horizontal(|ui| {
             ui.add_space(2.0);
@@ -3965,8 +4209,8 @@ impl SolarSoundApp {
 
         const ROW_HEIGHT: f32 = 36.0;
         let list_frame = egui::Frame::none()
-            .fill(BG_LIST)
-            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .fill(bg_list())
+            .stroke(egui::Stroke::new(1.0_f32, border()))
             .rounding(8.0)
             .inner_margin(egui::Margin::same(1.0));
         let mut play_request = None;
@@ -3986,11 +4230,11 @@ impl SolarSoundApp {
                             "Votre file de lecture est vide"
                         })
                         .size(19.0)
-                        .color(TEXT),
+                        .color(text_primary()),
                     );
                     ui.label(
                         egui::RichText::new("Ajoutez des fichiers audio ou déposez-les ici.")
-                            .color(TEXT_SECONDARY),
+                            .color(text_secondary()),
                     );
                 });
                 return;
@@ -4069,24 +4313,28 @@ impl SolarSoundApp {
                         {
                             let painter = ui.painter();
                             if selected {
-                                painter.rect_filled(rect, 0.0, HIGHLIGHT_BG);
+                                painter.rect_filled(rect, 0.0, highlight_bg());
                                 painter.rect_filled(
                                     egui::Rect::from_min_size(
                                         rect.min,
                                         egui::vec2(3.0, rect.height()),
                                     ),
                                     0.0,
-                                    ACCENT,
+                                    accent(),
                                 );
                             } else if hovered {
-                                painter.rect_filled(rect, 0.0, BG_SECONDARY);
+                                painter.rect_filled(rect, 0.0, bg_secondary());
                             }
                             painter.hline(
                                 rect.x_range(),
                                 rect.bottom() - 0.5,
-                                egui::Stroke::new(1.0_f32, BG_SECONDARY),
+                                egui::Stroke::new(1.0_f32, bg_secondary()),
                             );
-                            let color = if selected || active { ACCENT } else { TEXT };
+                            let color = if selected || active {
+                                accent()
+                            } else {
+                                text_primary()
+                            };
                             let font = if active {
                                 style::bold_font(13.0)
                             } else {
@@ -4113,7 +4361,7 @@ impl SolarSoundApp {
                             ui.painter().hline(
                                 rect.x_range(),
                                 rect.top() + 1.0,
-                                egui::Stroke::new(2.0_f32, ACCENT),
+                                egui::Stroke::new(2.0_f32, accent()),
                             );
                         }
                         if is_favorite || hovered {
@@ -4122,7 +4370,7 @@ impl SolarSoundApp {
                                 egui::Id::new(("queue-heart", index)),
                                 egui::Sense::click(),
                             );
-                            heart_image(is_favorite, 24.0, ACCENT).paint_at(
+                            heart_image(is_favorite, 24.0, accent()).paint_at(
                                 ui,
                                 egui::Rect::from_center_size(
                                     heart_rect.center(),
@@ -4194,6 +4442,8 @@ impl SolarSoundApp {
             0 => self.draw_playlist_tab(ui, hovering_files),
             1 => self.draw_video_tab(ui),
             2 => self.draw_playlists_tab(ui),
+            // Gère son propre défilement, donc hors de la ScrollArea commune.
+            8 => self.draw_lyrics_tab(ui),
             tab => {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -4309,15 +4559,112 @@ fn build_search_results(
     results
 }
 
+/// Icônes qui gardent leurs propres couleurs (pas de teinte du thème).
+const MULTICOLOR_ICONS: [&str; 1] = ["defaultcover.svg"];
+
+/// Les SVG sont dessinés avec la couleur d'accent par défaut (`#f5a623`, et
+/// `#1e1a12` pour lecture/pause). Le `tint` d'egui MULTIPLIE les couleurs : une
+/// icône ambre teintée avec un autre accent deviendrait terne ou noire. On
+/// passe donc les icônes en blanc une fois pour toutes ; le `tint` donne alors
+/// exactement la couleur du thème (équivalent du `SourceIn` de Qt côté Python).
+fn white_svg(filename: &'static str, bytes: &'static [u8]) -> Arc<[u8]> {
+    type WhiteIcons = std::sync::Mutex<HashMap<&'static str, Arc<[u8]>>>;
+    static CACHE: OnceLock<WhiteIcons> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    Arc::clone(cache.entry(filename).or_insert_with(|| {
+        let text = String::from_utf8_lossy(bytes)
+            .replace("#f5a623", "#ffffff")
+            .replace("#1e1a12", "#ffffff");
+        Arc::from(text.into_bytes())
+    }))
+}
+
+/// Icône SVG teintée avec une couleur du thème (voir `white_svg`).
 fn svg_image(
     filename: &'static str,
     bytes: &'static [u8],
     size: f32,
     tint: egui::Color32,
 ) -> egui::Image<'static> {
-    egui::Image::from_bytes(format!("bytes://{filename}"), bytes)
-        .fit_to_exact_size(egui::vec2(size, size))
-        .tint(tint)
+    if MULTICOLOR_ICONS.contains(&filename) {
+        return egui::Image::from_bytes(format!("bytes://{filename}"), bytes)
+            .fit_to_exact_size(egui::vec2(size, size))
+            .tint(tint);
+    }
+    egui::Image::from_bytes(
+        // La taille fait partie de l'adresse : egui 0.29 met la texture en cache
+        // par adresse seule, et agrandirait sinon une version plus petite (flou).
+        format!("bytes://white-{size}-{filename}"),
+        egui::load::Bytes::Shared(white_svg(filename, bytes)),
+    )
+    .fit_to_exact_size(egui::vec2(size, size))
+    .tint(tint)
+}
+
+/// Icône blanche à la taille native, pour les onglets (la teinte est donnée au
+/// dessin, voir `style::paint_tab`).
+fn white_image(filename: &'static str, bytes: &'static [u8]) -> egui::Image<'static> {
+    egui::Image::from_bytes(
+        format!("bytes://white-{filename}"),
+        egui::load::Bytes::Shared(white_svg(filename, bytes)),
+    )
+}
+
+/// Luminance relative (WCAG) d'une couleur.
+fn relative_luminance(color: egui::Color32) -> f32 {
+    let linear = |channel: u8| {
+        let value = f32::from(channel) / 255.0;
+        if value <= 0.04045 {
+            value / 12.92
+        } else {
+            ((value + 0.055) / 1.055).powf(2.4)
+        }
+    };
+    0.2126 * linear(color.r()) + 0.7152 * linear(color.g()) + 0.0722 * linear(color.b())
+}
+
+fn contrast_ratio(a: egui::Color32, b: egui::Color32) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Couleur de l'icône lecture/pause, posée sur le bouton d'**accent** (elle ne
+/// peut donc pas avoir la couleur d'accent comme les autres icônes). Règle de
+/// la version Python : la couleur de fond des boutons, ou blanc si ce fond est
+/// clair. Garde-fou en plus : si le résultat se confond avec l'accent, on prend
+/// noir ou blanc selon la clarté de l'accent.
+fn play_icon_color_for(button_background: egui::Color32, accent: egui::Color32) -> egui::Color32 {
+    let lightness = (u16::from(
+        button_background
+            .r()
+            .max(button_background.g())
+            .max(button_background.b()),
+    ) + u16::from(
+        button_background
+            .r()
+            .min(button_background.g())
+            .min(button_background.b()),
+    )) / 2;
+    let preferred = if lightness > 150 {
+        egui::Color32::WHITE
+    } else {
+        button_background
+    };
+    if contrast_ratio(preferred, accent) >= 2.5 {
+        return preferred;
+    }
+    if relative_luminance(accent) > 0.4 {
+        egui::Color32::from_rgb(20, 20, 20)
+    } else {
+        egui::Color32::WHITE
+    }
+}
+
+fn play_icon_color() -> egui::Color32 {
+    play_icon_color_for(btn_bg(), accent())
 }
 
 fn icon_text_button(
@@ -4328,7 +4675,7 @@ fn icon_text_button(
     icon_size: f32,
     enabled: bool,
 ) -> egui::Response {
-    let tint = if enabled { ACCENT } else { BORDER_BRIGHT };
+    let tint = if enabled { accent() } else { border_bright() };
     ui.add_enabled(
         enabled,
         egui::Button::image_and_text(svg_image(filename, bytes, icon_size, tint), label),
@@ -4346,10 +4693,10 @@ fn mode_button(
         ui,
         egui::vec2(32.0, 32.0),
         6.0,
-        BG_SECONDARY,
-        BG_SECONDARY,
-        BORDER_BRIGHT,
-        ACCENT,
+        bg_secondary(),
+        bg_secondary(),
+        border_bright(),
+        accent(),
         enabled,
     );
     icon.paint_at(
@@ -4373,6 +4720,7 @@ fn paint_icon_in(ui: &egui::Ui, rect: egui::Rect, icon: egui::Image<'static>) {
 /// Cœur des favoris : plein s'il est actif, contour sinon (comme Python).
 fn heart_image(favorite: bool, size: f32, tint: egui::Color32) -> egui::Image<'static> {
     static OUTLINE: OnceLock<Arc<[u8]>> = OnceLock::new();
+    // Le contour est en blanc dès la source : la teinte donne la couleur du thème.
     if favorite {
         return svg_image(
             "heart.svg",
@@ -4384,12 +4732,12 @@ fn heart_image(favorite: bool, size: f32, tint: egui::Color32) -> egui::Image<'s
     let bytes = OUTLINE.get_or_init(|| {
         let text = String::from_utf8_lossy(include_bytes!("../assets/icons/heart.svg")).replace(
             "fill:#f5a623;fill-opacity:1;stroke-width:1.50733",
-            "fill:none;stroke:#f5a623;stroke-width:4;stroke-linejoin:round;stroke-linecap:round",
+            "fill:none;stroke:#ffffff;stroke-width:4;stroke-linejoin:round;stroke-linecap:round",
         );
         Arc::from(text.into_bytes().into_boxed_slice())
     });
     egui::Image::from_bytes(
-        "bytes://heart-outline.svg",
+        format!("bytes://heart-outline-{size}.svg"),
         egui::load::Bytes::Shared(Arc::clone(bytes)),
     )
     .fit_to_exact_size(egui::vec2(size, size))
@@ -4401,9 +4749,12 @@ impl eframe::App for SolarSoundApp {
         self.poll_folder_scan();
         self.poll_library_index_scan();
         self.poll_track_metadata(context);
+        self.sync_theme(context);
+        self.sync_spatial_config();
         self.poll_timeline_analysis(context);
         self.poll_cd_metadata(context);
         self.receive_player_events();
+        self.update_video_frame(context);
         self.draw_cd_picker(context);
         self.poll_playlist_job(context);
         let dropped_files = context.input(|input| input.raw.dropped_files.clone());
@@ -4419,13 +4770,7 @@ impl eframe::App for SolarSoundApp {
         for file in dropped_files {
             if let Some(path) = file.path {
                 match classify_media_file(&path) {
-                    MediaKind::Audio => self.add_files([path]),
-                    MediaKind::Video => {
-                        self.error_message = Some(
-                            "vidéo reconnue, mais l’import vidéo attend le moteur de lecture"
-                                .to_owned(),
-                        );
-                    }
+                    MediaKind::Audio | MediaKind::Video => self.add_files([path]),
                     MediaKind::Unsupported => {
                         self.error_message = Some("format audio non pris en charge".to_owned());
                     }
@@ -4437,50 +4782,57 @@ impl eframe::App for SolarSoundApp {
         }
         let hovering_files = context.input(|input| !input.raw.hovered_files.is_empty());
 
-        self.handle_shortcuts(context);
-        egui::TopBottomPanel::top("menu-bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_LIST)
-                    .inner_margin(egui::Margin::symmetric(4.0, 4.0)),
-            )
-            .show_separator_line(false)
-            .show(context, |ui| {
-                self.draw_menu_bar(ui);
-            });
-        egui::TopBottomPanel::bottom("status-bar")
-            .frame(
-                egui::Frame::none()
-                    .fill(BG_LIST)
-                    .inner_margin(egui::Margin::symmetric(10.0, 3.0)),
-            )
-            .show_separator_line(false)
-            .show(context, |ui| {
-                let top = ui.max_rect().top() - 3.0;
-                let range = context.screen_rect().x_range();
-                ui.painter()
-                    .hline(range, top, egui::Stroke::new(1.0_f32, BORDER));
-                self.draw_status_bar(ui);
-            });
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::none()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
-            )
-            .show(context, |ui| {
-                ui.spacing_mut().item_spacing.y = 8.0;
-                self.draw_header(ui);
-                let (line, _) = ui.allocate_exact_size(
-                    egui::vec2(ui.available_width(), 1.0),
-                    egui::Sense::hover(),
-                );
-                ui.painter().rect_filled(line, 0.0, BORDER);
-                self.draw_track_area(ui);
-                self.draw_progress(ui);
-                self.draw_transport(ui);
-                self.draw_tabs(ui, hovering_files);
-            });
+        // En plein écran, Échap, Espace, flèches… sont gérés par l'écran vidéo.
+        if !self.video_fullscreen {
+            self.handle_shortcuts(context);
+        }
+        if self.video_fullscreen {
+            self.draw_video_fullscreen(context);
+        } else {
+            egui::TopBottomPanel::top("menu-bar")
+                .frame(
+                    egui::Frame::none()
+                        .fill(bg_list())
+                        .inner_margin(egui::Margin::symmetric(4.0, 4.0)),
+                )
+                .show_separator_line(false)
+                .show(context, |ui| {
+                    self.draw_menu_bar(ui);
+                });
+            egui::TopBottomPanel::bottom("status-bar")
+                .frame(
+                    egui::Frame::none()
+                        .fill(bg_list())
+                        .inner_margin(egui::Margin::symmetric(10.0, 3.0)),
+                )
+                .show_separator_line(false)
+                .show(context, |ui| {
+                    let top = ui.max_rect().top() - 3.0;
+                    let range = context.screen_rect().x_range();
+                    ui.painter()
+                        .hline(range, top, egui::Stroke::new(1.0_f32, border()));
+                    self.draw_status_bar(ui);
+                });
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::none()
+                        .fill(bg())
+                        .inner_margin(egui::Margin::symmetric(12.0, 8.0)),
+                )
+                .show(context, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    self.draw_header(ui);
+                    let (line, _) = ui.allocate_exact_size(
+                        egui::vec2(ui.available_width(), 1.0),
+                        egui::Sense::hover(),
+                    );
+                    ui.painter().rect_filled(line, 0.0, border());
+                    self.draw_track_area(ui);
+                    self.draw_progress(ui);
+                    self.draw_transport(ui);
+                    self.draw_tabs(ui, hovering_files);
+                });
+        }
         self.draw_playlist_dialogs(context);
         let title = match self
             .current_index
@@ -4495,7 +4847,9 @@ impl eframe::App for SolarSoundApp {
             context.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
-        self.capture_window_state(context);
+        if !self.video_fullscreen {
+            self.capture_window_state(context);
+        }
         self.save_session_if_needed(false);
         context.request_repaint_after(Duration::from_millis(100));
     }
@@ -4507,6 +4861,11 @@ impl eframe::App for SolarSoundApp {
 
 fn is_audio_file(path: &Path) -> bool {
     classify_media_file(path) == MediaKind::Audio
+}
+
+/// Audio ou vidéo : tout ce que le lecteur sait jouer.
+fn is_playable_media(path: &Path) -> bool {
+    classify_media_file(path) != MediaKind::Unsupported
 }
 
 fn spawn_folder_scan(folder: PathBuf) -> io::Result<FolderScan> {
@@ -4720,7 +5079,7 @@ fn collect_audio_files(
             let file_type = entry.file_type()?;
             if file_type.is_dir() || (file_type.is_symlink() && path.is_dir()) {
                 pending.push(path);
-            } else if (file_type.is_file() || file_type.is_symlink()) && is_audio_file(&path) {
+            } else if (file_type.is_file() || file_type.is_symlink()) && is_playable_media(&path) {
                 files.push(path);
             }
             entries_scanned += 1;
@@ -5026,6 +5385,80 @@ mod tests {
     }
 
     #[test]
+    fn play_icon_contrasts_with_the_accent_button() {
+        let amber = super::egui::Color32::from_rgb(245, 166, 35);
+        let dark = super::egui::Color32::from_rgb(30, 26, 18);
+        // Thème par défaut : l'icône garde la couleur de fond des boutons.
+        assert_eq!(super::play_icon_color_for(dark, amber), dark);
+        // Fond de bouton clair : blanc, sauf si l'accent est lui-même clair.
+        let light = super::egui::Color32::from_rgb(235, 235, 235);
+        let blue = super::egui::Color32::from_rgb(20, 60, 160);
+        assert_eq!(
+            super::play_icon_color_for(light, blue),
+            super::egui::Color32::WHITE
+        );
+        assert_ne!(
+            super::play_icon_color_for(light, amber),
+            super::egui::Color32::WHITE
+        );
+        // Fond de bouton sombre sur accent sombre : jamais invisible.
+        let navy = super::egui::Color32::from_rgb(10, 20, 60);
+        assert_eq!(
+            super::play_icon_color_for(navy, blue),
+            super::egui::Color32::WHITE
+        );
+    }
+
+    #[test]
+    fn icons_are_whitened_so_the_theme_tint_is_exact() {
+        let play = String::from_utf8(
+            super::white_svg("play.svg", include_bytes!("../assets/icons/play.svg")).to_vec(),
+        )
+        .unwrap();
+        assert!(!play.contains("#1e1a12") && play.contains("fill:#ffffff"));
+        let next = String::from_utf8(
+            super::white_svg("next.svg", include_bytes!("../assets/icons/next.svg")).to_vec(),
+        )
+        .unwrap();
+        assert!(!next.contains("#f5a623"));
+    }
+
+    #[test]
+    fn surround_panels_start_from_the_engine_defaults() {
+        // Les curseurs affichés au premier lancement = réglages réels du moteur.
+        let panels = super::panels::PanelState::default();
+        assert_eq!(panels.spatial_config(), super::SpatialConfig::default());
+    }
+
+    #[test]
+    fn surround_panels_round_trip_the_engine_configuration() {
+        let config = super::SpatialConfig {
+            gain_fl: 0.4,
+            gain_c: 1.2,
+            gain_fr: 0.9,
+            gain_sl: 0.3,
+            gain_sr: 1.7,
+            gain_lfe: 0.5,
+            double_front_to_surround: false,
+            surround_blend: 0.25,
+            phase_to_surround: true,
+            phase_rear_blend: 0.35,
+            mix_to_lfe: false,
+            lfe_low_pass_hz: 150.0,
+            lfe_gain: 1.6,
+            master_volume: 1.0,
+            stereo_separation: 0.5,
+            mix_mono: false,
+            invert_stereo: true,
+            rotation_enabled: true,
+            rotation_speed: 0.6,
+            rotation_spread: 0.9,
+        };
+        let panels = super::panels::PanelState::with_spatial(&config);
+        assert_eq!(panels.spatial_config(), config);
+    }
+
+    #[test]
     fn cd_tracks_are_audio_and_get_a_readable_name() {
         let cd_track = PathBuf::from("cdda:///D:/track/7");
         assert_eq!(classify_media_file(&cd_track), MediaKind::Audio);
@@ -5246,7 +5679,7 @@ mod tests {
     }
 
     #[test]
-    fn playlist_loading_skips_missing_video_and_unsupported_media() {
+    fn playlist_loading_keeps_videos_and_skips_missing_and_unsupported_media() {
         let folder = temporary_folder();
         let available = folder.join("available.mp3");
         fs::write(&available, []).unwrap();
@@ -5275,9 +5708,8 @@ mod tests {
         ];
 
         let availability = available_playlist_paths(&tracks);
-        assert_eq!(availability.paths, vec![available]);
+        assert_eq!(availability.paths, vec![available, video]);
         assert_eq!(availability.missing, 1);
-        assert_eq!(availability.videos, 1);
         assert_eq!(availability.unsupported, 1);
         fs::remove_dir_all(folder).unwrap();
     }

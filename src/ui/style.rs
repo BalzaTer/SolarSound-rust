@@ -11,12 +11,9 @@ use eframe::egui::{
 };
 
 use super::{
-    ACCENT, ACCENT_DARK, BG, BG_LIST, BG_SECONDARY, BORDER, BORDER_BRIGHT, HIGHLIGHT_BG, TEXT,
-    TEXT_MUTED,
+    accent, accent_dark, bg, bg_list, bg_secondary, border, border_bright, btn_bg, highlight_bg,
+    text_muted, text_primary,
 };
-
-/// Couleur de survol du bouton de lecture (`accent.lighter(115)` côté Qt).
-pub const ACCENT_HOVER: Color32 = Color32::from_rgb(255, 190, 77);
 
 pub fn bold_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name("bold".into()))
@@ -30,40 +27,111 @@ pub fn bold(text: impl Into<String>, size: f32) -> egui::RichText {
     egui::RichText::new(text).font(bold_font(size))
 }
 
-/// Charge Segoe UI / Consolas depuis le dossier Fonts de Windows quand ils
-/// existent (police de la version Python). Ailleurs, les polices egui par
-/// défaut servent de repli, ce qui garde l'application utilisable.
-pub fn install_fonts(ctx: &egui::Context) {
+/// Réglages de police (Paramètres > Polices), mêmes clés que la session Python.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FontSettings {
+    pub family: String,
+    pub size: u32,
+    pub mono_family: String,
+    pub mono_size: u32,
+}
+
+impl Default for FontSettings {
+    fn default() -> Self {
+        Self {
+            family: "Segoe UI".to_owned(),
+            size: 13,
+            mono_family: "Consolas".to_owned(),
+            mono_size: 11,
+        }
+    }
+}
+
+impl FontSettings {
+    /// Lit `font_cfg` de la session ; une clé absente garde sa valeur par défaut.
+    pub fn from_session(value: &serde_json::Value) -> Self {
+        let default = Self::default();
+        let text = |key: &str, fallback: String| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_str)
+                .filter(|name| !name.is_empty())
+                .map_or(fallback, str::to_owned)
+        };
+        let size = |key: &str, fallback: u32| {
+            value
+                .get(key)
+                .and_then(serde_json::Value::as_u64)
+                .map_or(fallback, |size| size.clamp(8, 28) as u32)
+        };
+        Self {
+            family: text("family", default.family),
+            size: size("size", default.size),
+            mono_family: text("mono_family", default.mono_family),
+            mono_size: size("mono_size", default.mono_size),
+        }
+    }
+
+    pub fn to_session(&self) -> serde_json::Value {
+        serde_json::json!({
+            "family": self.family,
+            "size": self.size,
+            "mono_family": self.mono_family,
+            "mono_size": self.mono_size,
+        })
+    }
+}
+
+/// Fichiers du dossier Fonts de Windows pour une famille : (normal, gras, léger).
+fn font_files(family: &str) -> (&'static str, Option<&'static str>, Option<&'static str>) {
+    match family {
+        "Tahoma" => ("tahoma.ttf", Some("tahomabd.ttf"), None),
+        "Arial" => ("arial.ttf", Some("arialbd.ttf"), None),
+        "Calibri" => ("calibri.ttf", Some("calibrib.ttf"), Some("calibril.ttf")),
+        "Verdana" => ("verdana.ttf", Some("verdanab.ttf"), None),
+        "Trebuchet MS" => ("trebuc.ttf", Some("trebucbd.ttf"), None),
+        "Consolas" => ("consola.ttf", Some("consolab.ttf"), None),
+        "Courier New" => ("cour.ttf", Some("courbd.ttf"), None),
+        // « Segoe UI » et toute famille inconnue.
+        _ => ("segoeui.ttf", Some("segoeuib.ttf"), Some("segoeuil.ttf")),
+    }
+}
+
+/// Charge les polices choisies depuis le dossier Fonts de Windows quand elles
+/// existent. Ailleurs, les polices egui par défaut servent de repli, ce qui
+/// garde l'application utilisable.
+pub fn install_fonts(ctx: &egui::Context, settings: &FontSettings) {
     let mut fonts = FontDefinitions::default();
     let windows_dir = std::env::var_os("WINDIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
     let fonts_dir = windows_dir.join("Fonts");
     let load = |name: &str| std::fs::read(fonts_dir.join(name)).ok();
+    let add = |fonts: &mut FontDefinitions, file: &str| -> Option<String> {
+        let data = load(file)?;
+        fonts
+            .font_data
+            .insert(file.to_owned(), FontData::from_owned(data));
+        Some(file.to_owned())
+    };
 
-    if let Some(data) = load("segoeui.ttf") {
-        fonts
-            .font_data
-            .insert("segoeui".to_owned(), FontData::from_owned(data));
+    let (regular, bold_file, light_file) = font_files(&settings.family);
+    let regular_key = add(&mut fonts, regular);
+    if let Some(key) = &regular_key {
         if let Some(list) = fonts.families.get_mut(&FontFamily::Proportional) {
-            list.insert(0, "segoeui".to_owned());
+            list.insert(0, key.clone());
         }
     }
-    if let Some(data) = load("consola.ttf") {
-        fonts
-            .font_data
-            .insert("consolas".to_owned(), FontData::from_owned(data));
+    let (mono_regular, _, _) = font_files(&settings.mono_family);
+    if let Some(key) = add(&mut fonts, mono_regular) {
         if let Some(list) = fonts.families.get_mut(&FontFamily::Monospace) {
-            list.insert(0, "consolas".to_owned());
+            list.insert(0, key);
         }
     }
-    if let Some(data) = load("seguisym.ttf") {
-        fonts
-            .font_data
-            .insert("seguisym".to_owned(), FontData::from_owned(data));
+    if let Some(key) = add(&mut fonts, "seguisym.ttf") {
         for family in [FontFamily::Proportional, FontFamily::Monospace] {
             if let Some(list) = fonts.families.get_mut(&family) {
-                list.push("seguisym".to_owned());
+                list.push(key.clone());
             }
         }
     }
@@ -73,16 +141,10 @@ pub fn install_fonts(ctx: &egui::Context) {
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    for (family, file, key) in [
-        ("bold", "segoeuib.ttf", "segoeuib"),
-        ("light", "segoeuil.ttf", "segoeuil"),
-    ] {
+    for (family, file) in [("bold", bold_file), ("light", light_file)] {
         let mut list = base.clone();
-        if let Some(data) = load(file) {
-            fonts
-                .font_data
-                .insert(key.to_owned(), FontData::from_owned(data));
-            list.insert(0, key.to_owned());
+        if let Some(key) = file.and_then(|file| add(&mut fonts, file)) {
+            list.insert(0, key);
         }
         fonts.families.insert(FontFamily::Name(family.into()), list);
     }
@@ -90,60 +152,62 @@ pub fn install_fonts(ctx: &egui::Context) {
 }
 
 /// Équivalent du `STYLESHEET` / `build_stylesheet` Python.
-pub fn apply_theme(ctx: &egui::Context) {
+pub fn apply_theme(ctx: &egui::Context, fonts: &FontSettings) {
     let mut visuals = egui::Visuals::dark();
     visuals.override_text_color = None;
-    visuals.panel_fill = BG;
-    visuals.window_fill = BG_SECONDARY;
-    visuals.window_stroke = Stroke::new(1.0, BORDER_BRIGHT);
+    visuals.panel_fill = bg();
+    visuals.window_fill = bg_secondary();
+    visuals.window_stroke = Stroke::new(1.0, border_bright());
     visuals.window_rounding = Rounding::same(8.0);
     visuals.menu_rounding = Rounding::same(6.0);
-    visuals.extreme_bg_color = BG_LIST;
-    visuals.faint_bg_color = BG_SECONDARY;
-    visuals.code_bg_color = BG_SECONDARY;
-    visuals.hyperlink_color = ACCENT;
+    visuals.extreme_bg_color = bg_list();
+    visuals.faint_bg_color = bg_secondary();
+    visuals.code_bg_color = bg_secondary();
+    visuals.hyperlink_color = accent();
     visuals.window_shadow = epaint::Shadow::NONE;
     visuals.popup_shadow = epaint::Shadow::NONE;
     visuals.handle_shape = egui::style::HandleShape::Circle;
-    visuals.selection.bg_fill = HIGHLIGHT_BG;
-    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
-    visuals.text_cursor.stroke = Stroke::new(1.5, ACCENT);
+    visuals.selection.bg_fill = highlight_bg();
+    visuals.selection.stroke = Stroke::new(1.0, accent());
+    visuals.text_cursor.stroke = Stroke::new(1.5, accent());
 
     let rounding = Rounding::same(6.0);
     let w = &mut visuals.widgets;
-    w.noninteractive.bg_fill = BG;
-    w.noninteractive.weak_bg_fill = BG;
-    w.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
-    w.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.noninteractive.bg_fill = bg();
+    w.noninteractive.weak_bg_fill = bg();
+    w.noninteractive.bg_stroke = Stroke::new(1.0, border());
+    w.noninteractive.fg_stroke = Stroke::new(1.0, text_primary());
     w.noninteractive.rounding = rounding;
 
-    w.inactive.bg_fill = BG_SECONDARY;
-    w.inactive.weak_bg_fill = BG_SECONDARY;
-    w.inactive.bg_stroke = Stroke::new(1.0, BORDER_BRIGHT);
-    w.inactive.fg_stroke = Stroke::new(1.0, TEXT);
+    w.inactive.bg_fill = btn_bg();
+    w.inactive.weak_bg_fill = btn_bg();
+    w.inactive.bg_stroke = Stroke::new(1.0, border_bright());
+    w.inactive.fg_stroke = Stroke::new(1.0, text_primary());
     w.inactive.rounding = rounding;
 
-    w.hovered.bg_fill = BG_SECONDARY;
-    w.hovered.weak_bg_fill = BG_SECONDARY;
-    w.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
-    w.hovered.fg_stroke = Stroke::new(1.0, ACCENT);
+    w.hovered.bg_fill = btn_bg();
+    w.hovered.weak_bg_fill = btn_bg();
+    w.hovered.bg_stroke = Stroke::new(1.0, accent());
+    w.hovered.fg_stroke = Stroke::new(1.0, accent());
     w.hovered.rounding = rounding;
     w.hovered.expansion = 0.0;
 
-    w.active.bg_fill = ACCENT;
-    w.active.weak_bg_fill = ACCENT;
-    w.active.bg_stroke = Stroke::new(1.0, ACCENT);
-    w.active.fg_stroke = Stroke::new(1.0, BG);
+    w.active.bg_fill = accent();
+    w.active.weak_bg_fill = accent();
+    w.active.bg_stroke = Stroke::new(1.0, accent());
+    w.active.fg_stroke = Stroke::new(1.0, bg());
     w.active.rounding = rounding;
     w.active.expansion = 0.0;
 
-    w.open.bg_fill = HIGHLIGHT_BG;
-    w.open.weak_bg_fill = HIGHLIGHT_BG;
-    w.open.bg_stroke = Stroke::new(1.0, ACCENT);
-    w.open.fg_stroke = Stroke::new(1.0, ACCENT);
+    w.open.bg_fill = highlight_bg();
+    w.open.weak_bg_fill = highlight_bg();
+    w.open.bg_stroke = Stroke::new(1.0, accent());
+    w.open.fg_stroke = Stroke::new(1.0, accent());
     w.open.rounding = rounding;
     ctx.set_visuals(visuals);
 
+    let size = fonts.size as f32;
+    let mono_size = fonts.mono_size as f32;
     ctx.style_mut(|style| {
         style.spacing.item_spacing = vec2(4.0, 6.0);
         style.spacing.button_padding = vec2(14.0, 6.0);
@@ -153,11 +217,14 @@ pub fn apply_theme(ctx: &egui::Context) {
         style.spacing.scroll.handle_min_length = 20.0;
         style.spacing.menu_margin = egui::Margin::symmetric(4.0, 4.0);
         style.text_styles = [
-            (egui::TextStyle::Small, FontId::proportional(11.0)),
-            (egui::TextStyle::Body, FontId::proportional(13.0)),
-            (egui::TextStyle::Button, FontId::proportional(13.0)),
-            (egui::TextStyle::Heading, FontId::proportional(18.0)),
-            (egui::TextStyle::Monospace, FontId::monospace(12.0)),
+            (egui::TextStyle::Small, FontId::proportional(size - 2.0)),
+            (egui::TextStyle::Body, FontId::proportional(size)),
+            (egui::TextStyle::Button, FontId::proportional(size)),
+            (egui::TextStyle::Heading, FontId::proportional(size + 5.0)),
+            (
+                egui::TextStyle::Monospace,
+                FontId::monospace(mono_size + 1.0),
+            ),
         ]
         .into();
     });
@@ -202,9 +269,9 @@ pub fn spaced_text_size(ui: &Ui, text: &str, font: &FontId, spacing: f32) -> egu
     let mut width = 0.0;
     let mut height = 0.0_f32;
     for character in text.chars() {
-        let galley = ui
-            .painter()
-            .layout_no_wrap(character.to_string(), font.clone(), TEXT);
+        let galley =
+            ui.painter()
+                .layout_no_wrap(character.to_string(), font.clone(), text_primary());
         width += galley.size().x + spacing;
         height = height.max(galley.size().y);
     }
@@ -236,7 +303,7 @@ pub fn group_box<R>(
     let top = ui.cursor().top();
     let left = ui.cursor().left();
     let frame = egui::Frame::none()
-        .stroke(Stroke::new(1.0, BORDER))
+        .stroke(Stroke::new(1.0, border()))
         .rounding(8.0)
         .inner_margin(egui::Margin {
             left: 10.0,
@@ -254,7 +321,7 @@ pub fn group_box<R>(
         .chars()
         .map(|character| {
             painter
-                .layout_no_wrap(character.to_string(), title_font.clone(), ACCENT)
+                .layout_no_wrap(character.to_string(), title_font.clone(), accent())
                 .size()
                 .x
                 + 1.0
@@ -262,13 +329,13 @@ pub fn group_box<R>(
         .sum();
     let label_rect =
         Rect::from_min_size(pos2(left + 10.0, top - 9.0), vec2(text_width + 12.0, 18.0));
-    painter.rect_filled(label_rect, 0.0, BG);
+    painter.rect_filled(label_rect, 0.0, bg());
     paint_spaced_text(
         painter,
         pos2(left + 16.0, top - 9.0),
         title,
         &title_font,
-        ACCENT,
+        accent(),
         1.0,
     );
     response
@@ -285,7 +352,7 @@ pub fn slider_h(
     groove_height: f32,
 ) -> Response {
     let enabled = ui.is_enabled();
-    let color = if enabled { color } else { BORDER_BRIGHT };
+    let color = if enabled { color } else { border_bright() };
     let (rect, mut response) = ui.allocate_exact_size(vec2(width, 20.0), Sense::click_and_drag());
     let (min, max) = (*range.start(), *range.end());
     let radius = if enabled && (response.hovered() || response.dragged()) {
@@ -313,10 +380,10 @@ pub fn slider_h(
     let handle_x = travel_left + ratio * (travel_right - travel_left);
     let painter = ui.painter();
     let groove = Rect::from_center_size(rect.center(), vec2(rect.width(), groove_height));
-    painter.rect_filled(groove, groove_height * 0.5, BG_SECONDARY);
+    painter.rect_filled(groove, groove_height * 0.5, bg_secondary());
     let filled = Rect::from_min_max(groove.min, pos2(handle_x, groove.bottom()));
     painter.rect_filled(filled, groove_height * 0.5, color);
-    painter.circle_filled(pos2(handle_x, rect.center().y), radius, BG);
+    painter.circle_filled(pos2(handle_x, rect.center().y), radius, bg());
     painter.circle_filled(pos2(handle_x, rect.center().y), radius - 2.0, color);
     if enabled && (response.hovered() || response.dragged()) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -352,13 +419,13 @@ pub fn slider_v(
     let handle_y = travel_bottom - ratio * (travel_bottom - travel_top);
     let painter = ui.painter();
     let groove = Rect::from_center_size(rect.center(), vec2(4.0, rect.height()));
-    painter.rect_filled(groove, 2.0, BG_SECONDARY);
+    painter.rect_filled(groove, 2.0, bg_secondary());
     painter.rect_filled(
         Rect::from_min_max(groove.min, pos2(groove.right(), handle_y)),
         2.0,
         color,
     );
-    painter.circle_filled(pos2(rect.center().x, handle_y), 7.0, BG);
+    painter.circle_filled(pos2(rect.center().x, handle_y), 7.0, bg());
     painter.circle_filled(pos2(rect.center().x, handle_y), 5.0, color);
     if response.hovered() || response.dragged() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -372,7 +439,9 @@ pub fn checkbox(ui: &mut Ui, checked: &mut bool, label: &str) -> Response {
 }
 
 pub fn checkbox_with_font(ui: &mut Ui, checked: &mut bool, label: &str, font: FontId) -> Response {
-    let galley = ui.painter().layout_no_wrap(label.to_owned(), font, TEXT);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, text_primary());
     let size = vec2(16.0 + 8.0 + galley.size().x, 22.0);
     let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
@@ -382,11 +451,15 @@ pub fn checkbox_with_font(ui: &mut Ui, checked: &mut bool, label: &str, font: Fo
     let box_rect = Rect::from_min_size(pos2(rect.left(), rect.center().y - 8.0), vec2(16.0, 16.0));
     let painter = ui.painter();
     let border = if response.hovered() || *checked {
-        ACCENT
+        accent()
     } else {
-        BORDER_BRIGHT
+        border_bright()
     };
-    painter.rect_filled(box_rect, 3.0, if *checked { ACCENT } else { BG_SECONDARY });
+    painter.rect_filled(
+        box_rect,
+        3.0,
+        if *checked { accent() } else { bg_secondary() },
+    );
     painter.rect_stroke(box_rect, 3.0, Stroke::new(1.0, border));
     painter.galley(
         pos2(
@@ -394,7 +467,7 @@ pub fn checkbox_with_font(ui: &mut Ui, checked: &mut bool, label: &str, font: Fo
             rect.center().y - galley.size().y * 0.5,
         ),
         galley,
-        TEXT,
+        text_primary(),
     );
     response
 }
@@ -420,7 +493,7 @@ pub fn round_button(
     let (rect, response) = ui.allocate_exact_size(size, sense);
     let active = enabled && (response.hovered() || response.is_pointer_button_down_on());
     let (fill, stroke) = if !enabled {
-        (BG, BG_SECONDARY)
+        (bg(), bg_secondary())
     } else if active {
         (hover_fill, hover_stroke)
     } else {
@@ -494,13 +567,13 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
         let grow = (10 - layer) as f32 * 2.8;
         painter.rect_filled(rect.expand(grow), radius + grow, rgba(245, 166, 35, 6));
     }
-    painter.rect_filled(rect, radius, with_alpha(BG_SECONDARY, 140));
+    painter.rect_filled(rect, radius, with_alpha(bg_secondary(), 140));
 
     if !enabled {
         let y = rect.top() + h * 0.62;
         painter.extend(Shape::dashed_line(
             &[pos2(rect.left() + 6.0, y), pos2(rect.right() - 6.0, y)],
-            Stroke::new(1.2, TEXT_MUTED),
+            Stroke::new(1.2, text_muted()),
             4.0,
             3.0,
         ));
@@ -509,7 +582,7 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
             egui::Align2::CENTER_CENTER,
             "Animation désactivée",
             FontId::proportional(13.0),
-            TEXT_MUTED,
+            text_muted(),
         );
         return;
     }
@@ -589,13 +662,13 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
         let (color, alpha) = if t < 0.55 {
             let k = t / 0.55;
             (
-                lerp_color(COL_FLARE, ACCENT, k),
+                lerp_color(COL_FLARE, accent(), k),
                 215.0 + (190.0 - 215.0) * k,
             )
         } else {
             let k = (t - 0.55) / 0.45;
             (
-                lerp_color(ACCENT, ACCENT_DARK, k),
+                lerp_color(accent(), accent_dark(), k),
                 190.0 + (150.0 - 190.0) * k,
             )
         };
@@ -622,7 +695,7 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
     }
     painter.add(Shape::mesh(fill));
     painter.add(Shape::line(top_curve, Stroke::new(1.6, COL_FLARE)));
-    painter.add(Shape::line(bottom_curve, Stroke::new(1.2, ACCENT_DARK)));
+    painter.add(Shape::line(bottom_curve, Stroke::new(1.2, accent_dark())));
 }
 
 // ───────────────────────── Barres de progression ─────────────────────────
@@ -631,17 +704,17 @@ pub fn paint_visualizer(ui: &Ui, rect: Rect, levels: &[f32], phase: f32, enabled
 pub fn paint_classic_progress(ui: &Ui, rect: Rect, progress: f32) {
     let painter = ui.painter();
     let groove = Rect::from_center_size(rect.center(), vec2(rect.width(), 4.0));
-    painter.rect_filled(groove, 2.0, BG_SECONDARY);
+    painter.rect_filled(groove, 2.0, bg_secondary());
     let travel_left = rect.left() + 7.0;
     let travel_right = (rect.right() - 7.0).max(travel_left + 1.0);
     let handle_x = travel_left + progress.clamp(0.0, 1.0) * (travel_right - travel_left);
     painter.rect_filled(
         Rect::from_min_max(groove.min, pos2(handle_x, groove.bottom())),
         2.0,
-        ACCENT,
+        accent(),
     );
-    painter.circle_filled(pos2(handle_x, rect.center().y), 7.0, BG);
-    painter.circle_filled(pos2(handle_x, rect.center().y), 5.0, ACCENT);
+    painter.circle_filled(pos2(handle_x, rect.center().y), 7.0, bg());
+    painter.circle_filled(pos2(handle_x, rect.center().y), 5.0, accent());
 }
 
 /// Barre « intensité » (capsules). Sans niveaux calculés, on dessine des points.
@@ -691,9 +764,9 @@ pub fn paint_intensity_progress(
             rect.bottom() - bar_height
         };
         let color = if x + bar_width * 0.5 <= played_until {
-            ACCENT
+            accent()
         } else {
-            BORDER
+            border()
         };
         painter.rect_filled(
             Rect::from_min_size(pos2(x, y), vec2(bar_width, bar_height)),
@@ -713,7 +786,7 @@ pub fn paint_tab(
     selected: bool,
 ) -> Response {
     let font = FontId::proportional(13.0);
-    let color = if selected { ACCENT } else { TEXT_MUTED };
+    let color = if selected { accent() } else { text_muted() };
     let galley = ui.painter().layout_no_wrap(label.to_owned(), font, color);
     let icon_size = 18.0;
     let width = 16.0 * 2.0 + 2.0 + icon_size + 8.0 + galley.size().x;
@@ -721,18 +794,18 @@ pub fn paint_tab(
     let (rect, response) = ui.allocate_exact_size(vec2(width, height), Sense::click());
     let hovered = response.hovered() && !selected;
     let fill = if selected {
-        BG
+        bg()
     } else if hovered {
-        BG_SECONDARY
+        bg_secondary()
     } else {
-        BG_LIST
+        bg_list()
     };
     let text_color = if selected {
-        ACCENT
+        accent()
     } else if hovered {
-        TEXT
+        text_primary()
     } else {
-        TEXT_MUTED
+        text_muted()
     };
     let rounding = Rounding {
         nw: 6.0,
@@ -742,16 +815,16 @@ pub fn paint_tab(
     };
     let painter = ui.painter();
     painter.rect_filled(rect, rounding, fill);
-    painter.rect_stroke(rect, rounding, Stroke::new(1.0, BORDER));
+    painter.rect_stroke(rect, rounding, Stroke::new(1.0, border()));
     let icon_rect = Rect::from_min_size(
         pos2(rect.left() + 17.0, rect.center().y - icon_size * 0.5),
         vec2(icon_size, icon_size),
     );
     if let Some(image) = icon {
         let tint = if selected {
-            ACCENT
+            accent()
         } else {
-            ACCENT.gamma_multiply(0.55)
+            accent().gamma_multiply(0.55)
         };
         image.tint(tint).paint_at(ui, icon_rect);
     }

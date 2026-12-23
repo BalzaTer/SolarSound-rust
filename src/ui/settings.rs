@@ -12,10 +12,13 @@ use std::collections::BTreeMap;
 use eframe::egui::{self, pos2, vec2, Color32, FontId, Rect, Sense, Stroke, Ui};
 use serde_json::Value;
 
+use solarsound::domain::SessionState;
+
 use super::style;
 use super::{
-    gain_to_python_volume, PlaybackState, python_volume_to_gain, SolarSoundApp, ACCENT, BG, BG_LIST,
-    BG_SECONDARY, BORDER, BORDER_BRIGHT, HIGHLIGHT_BG, TEXT, TEXT_MUTED, TEXT_SECONDARY,
+    accent, bg, bg_list, bg_secondary, border, border_bright, current_palette,
+    gain_to_python_volume, highlight_bg, python_volume_to_gain, set_palette, text_muted,
+    text_primary, text_secondary, PlaybackState, SolarSoundApp,
 };
 
 // ───────────────────────── Raccourcis : données ─────────────────────────
@@ -50,30 +53,102 @@ const SHORTCUT_ACTIONS: &[ShortcutAction] = &[
     action("stop", "Arrêt", "Escape", "Lecture", true),
     action("next", "Morceau suivant", "Right", "Lecture", true),
     action("prev", "Morceau précédent", "Left", "Lecture", true),
-    action("seek_fwd_5", "Avancer de 5 secondes", "Ctrl+Right", "Navigation dans le morceau", true),
-    action("seek_bwd_5", "Reculer de 5 secondes", "Ctrl+Left", "Navigation dans le morceau", true),
-    action("seek_fwd_60", "Avancer de 60 secondes", "Shift+Right", "Navigation dans le morceau", true),
-    action("seek_bwd_60", "Reculer de 60 secondes", "Shift+Left", "Navigation dans le morceau", true),
+    action(
+        "seek_fwd_5",
+        "Avancer de 5 secondes",
+        "Ctrl+Right",
+        "Navigation dans le morceau",
+        true,
+    ),
+    action(
+        "seek_bwd_5",
+        "Reculer de 5 secondes",
+        "Ctrl+Left",
+        "Navigation dans le morceau",
+        true,
+    ),
+    action(
+        "seek_fwd_60",
+        "Avancer de 60 secondes",
+        "Shift+Right",
+        "Navigation dans le morceau",
+        true,
+    ),
+    action(
+        "seek_bwd_60",
+        "Reculer de 60 secondes",
+        "Shift+Left",
+        "Navigation dans le morceau",
+        true,
+    ),
     action("volume_up", "Volume +", "Up", "Volume", true),
     action("volume_down", "Volume −", "Down", "Volume", true),
     action("mute", "Muet", "M", "Volume", true),
     action("fullscreen", "Plein écran (vidéo)", "F", "Vidéo", false),
     action("next_frame", "Image suivante", "Period", "Vidéo", false),
     action("prev_frame", "Image précédente", "Comma", "Vidéo", false),
-    action("speed_up", "Accélérer la lecture", "Ctrl+Up", "Vidéo", false),
-    action("speed_down", "Ralentir la lecture", "Ctrl+Down", "Vidéo", false),
-    action("speed_reset", "Vitesse normale (1×)", "Ctrl+0", "Vidéo", false),
+    action(
+        "speed_up",
+        "Accélérer la lecture",
+        "Ctrl+Up",
+        "Vidéo",
+        false,
+    ),
+    action(
+        "speed_down",
+        "Ralentir la lecture",
+        "Ctrl+Down",
+        "Vidéo",
+        false,
+    ),
+    action(
+        "speed_reset",
+        "Vitesse normale (1×)",
+        "Ctrl+0",
+        "Vidéo",
+        false,
+    ),
     action("open_file", "Ouvrir un fichier", "Ctrl+O", "Fichiers", true),
-    action("open_cd", "Ouvrir un CD audio", "Ctrl+Shift+D", "Fichiers", false),
-    action("scan_missing", "Rechercher les fichiers manquants", "Ctrl+Shift+R", "Fichiers", false),
+    action(
+        "open_cd",
+        "Ouvrir un CD audio",
+        "Ctrl+Shift+D",
+        "Fichiers",
+        false,
+    ),
+    action(
+        "scan_missing",
+        "Rechercher les fichiers manquants",
+        "Ctrl+Shift+R",
+        "Fichiers",
+        false,
+    ),
     action("tab_playlist", "Onglet Playlist", "Ctrl+L", "Onglets", true),
     action("tab_video", "Onglet Vidéo", "Ctrl+M", "Onglets", true),
-    action("tab_my_playlists", "Onglet Mes Playlists", "Ctrl+P", "Onglets", true),
+    action(
+        "tab_my_playlists",
+        "Onglet Mes Playlists",
+        "Ctrl+P",
+        "Onglets",
+        true,
+    ),
     action("tab_surround", "Onglet 5.1", "Ctrl+S", "Onglets", true),
-    action("tab_equalizer", "Onglet Égaliseur", "Ctrl+E", "Onglets", true),
+    action(
+        "tab_equalizer",
+        "Onglet Égaliseur",
+        "Ctrl+E",
+        "Onglets",
+        true,
+    ),
     action("tab_rotation", "Onglet Rotation", "Ctrl+T", "Onglets", true),
     action("tab_vinyl", "Onglet Vinyle", "Ctrl+I", "Onglets", true),
-    action("tab_settings", "Onglet Paramètres", "Ctrl+Shift+P", "Onglets", true),
+    action(
+        "tab_settings",
+        "Onglet Paramètres",
+        "Ctrl+Shift+P",
+        "Onglets",
+        true,
+    ),
     action("close", "Quitter", "Ctrl+Q", "Application", true),
 ];
 
@@ -231,7 +306,11 @@ pub(super) struct SettingsUi {
 
 const COLOR_ROWS: [(&str, &str, [u8; 3]); 12] = [
     ("Arrière-plan principal", "bg_main", [0x0f, 0x0d, 0x0a]),
-    ("Arrière-plan secondaire", "bg_secondary", [0x1e, 0x1a, 0x12]),
+    (
+        "Arrière-plan secondaire",
+        "bg_secondary",
+        [0x1e, 0x1a, 0x12],
+    ),
     ("Arrière-plan liste", "bg_list", [0x0c, 0x0a, 0x07]),
     ("Couleur d'accent", "accent", [0xf5, 0xa6, 0x23]),
     ("Accent foncé", "accent_dark", [0xc4, 0x7d, 0x0a]),
@@ -272,6 +351,88 @@ impl Default for SettingsUi {
             font_size: 13,
             mono_family: "Consolas".to_owned(),
             mono_size: 11,
+        }
+    }
+}
+
+/// Couleurs de la session (`{"bg_main": "#0f0d0a", …}`) ; une clé absente ou
+/// invalide garde la couleur par défaut.
+pub(super) fn colors_from_session(value: &Value) -> [[u8; 3]; 12] {
+    let mut colors = super::DEFAULT_PALETTE;
+    if let Value::Object(entries) = value {
+        for (index, (_, key, _)) in COLOR_ROWS.iter().enumerate() {
+            if let Some(parsed) = entries
+                .get(*key)
+                .and_then(Value::as_str)
+                .and_then(parse_hex)
+            {
+                colors[index] = parsed;
+            }
+        }
+    }
+    colors
+}
+
+fn colors_to_session(colors: &[[u8; 3]; 12]) -> Value {
+    let mut entries = serde_json::Map::new();
+    for (index, (_, key, _)) in COLOR_ROWS.iter().enumerate() {
+        let color = colors[index];
+        entries.insert(
+            (*key).to_owned(),
+            Value::String(format!("#{:02x}{:02x}{:02x}", color[0], color[1], color[2])),
+        );
+    }
+    Value::Object(entries)
+}
+
+/// Nom affiché dans la liste des thèmes pour des couleurs données.
+fn preset_name_for(session: &SessionState, colors: &[[u8; 3]; 12]) -> String {
+    if *colors == super::DEFAULT_PALETTE {
+        return "Défaut".to_owned();
+    }
+    if let Value::Object(stored) = &session.color_presets {
+        for (name, preset) in stored {
+            if colors_from_session(&preset.clone()) == *colors {
+                return name.clone();
+            }
+        }
+    }
+    CUSTOM_PRESET.to_owned()
+}
+
+/// Thème modifié à la main, sans préréglage correspondant.
+const CUSTOM_PRESET: &str = "Personnalisé";
+
+fn is_builtin_preset(name: &str) -> bool {
+    name == "Défaut" || name == CUSTOM_PRESET
+}
+
+impl SettingsUi {
+    /// Réglages restaurés depuis la session (couleurs, polices).
+    pub(super) fn from_session(session: &SessionState) -> Self {
+        let fonts = style::FontSettings::from_session(&session.font_cfg);
+        let colors = colors_from_session(&session.colors);
+        Self {
+            color_preset: preset_name_for(session, &colors),
+            colors,
+            font_family: fonts.family,
+            font_size: fonts.size,
+            mono_family: fonts.mono_family,
+            mono_size: fonts.mono_size,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn colors(&self) -> [[u8; 3]; 12] {
+        self.colors
+    }
+
+    pub(super) fn font_settings(&self) -> style::FontSettings {
+        style::FontSettings {
+            family: self.font_family.clone(),
+            size: self.font_size,
+            mono_family: self.mono_family.clone(),
+            mono_size: self.mono_size,
         }
     }
 }
@@ -331,7 +492,7 @@ fn combo_label(ui: &mut Ui, label: &str) {
         vec2(ui.available_width(), 28.0),
         egui::Layout::left_to_right(egui::Align::Center),
         |ui| {
-            ui.label(egui::RichText::new(label).size(13.0).color(TEXT));
+            ui.label(egui::RichText::new(label).size(13.0).color(text_primary()));
         },
     );
 }
@@ -394,8 +555,15 @@ impl SolarSoundApp {
 
     fn run_shortcut(&mut self, ctx: &egui::Context, action_id: &str, repeat: bool) {
         let seek_by = |app: &mut Self, seconds: f64| {
-            if let (Some(duration), true) = (app.duration, matches!(app.playback_state, PlaybackState::Playing | PlaybackState::Paused)) {
-                let target = (app.position.as_secs_f64() + seconds).clamp(0.0, duration.as_secs_f64());
+            if let (Some(duration), true) = (
+                app.duration,
+                matches!(
+                    app.playback_state,
+                    PlaybackState::Playing | PlaybackState::Paused
+                ),
+            ) {
+                let target =
+                    (app.position.as_secs_f64() + seconds).clamp(0.0, duration.as_secs_f64());
                 app.seek_to(std::time::Duration::from_secs_f64(target));
             }
         };
@@ -448,6 +616,33 @@ impl SolarSoundApp {
     }
 
     /// Exécute les raccourcis configurés (ignorés pendant une saisie).
+    /// Applique à l'interface les couleurs et polices choisies dans les
+    /// paramètres dès qu'elles changent, et les enregistre dans la session.
+    pub(super) fn sync_theme(&mut self, ctx: &egui::Context) {
+        let colors = self.settings.colors();
+        let fonts = self.settings.font_settings();
+        let colors_changed = colors != current_palette();
+        let fonts_changed = fonts != self.applied_fonts;
+        if !colors_changed && !fonts_changed {
+            return;
+        }
+        if colors_changed {
+            set_palette(&colors);
+            self.session.colors = colors_to_session(&colors);
+        }
+        if fonts.family != self.applied_fonts.family
+            || fonts.mono_family != self.applied_fonts.mono_family
+        {
+            style::install_fonts(ctx, &fonts);
+        }
+        style::apply_theme(ctx, &fonts);
+        if fonts_changed {
+            self.session.font_cfg = fonts.to_session();
+            self.applied_fonts = fonts;
+        }
+        self.mark_session_dirty();
+    }
+
     pub(super) fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         if self.settings.capturing.is_some() || ctx.wants_keyboard_input() {
             return;
@@ -493,12 +688,8 @@ impl SolarSoundApp {
             ui.spacing_mut().item_spacing.x = 2.0;
             for (index, (label, name, bytes)) in SUB_TABS.iter().enumerate() {
                 let selected = self.settings.sub_tab == index;
-                let response = style::paint_tab(
-                    ui,
-                    label,
-                    Some(egui::Image::from_bytes(format!("bytes://{name}"), *bytes)),
-                    selected,
-                );
+                let response =
+                    style::paint_tab(ui, label, Some(super::white_image(name, bytes)), selected);
                 if selected {
                     selected_rect = Some(response.rect);
                 }
@@ -507,9 +698,8 @@ impl SolarSoundApp {
                 }
             }
         });
-        let (line, _) =
-            ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-        ui.painter().rect_filled(line, 0.0, BORDER);
+        let (line, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+        ui.painter().rect_filled(line, 0.0, border());
         if let Some(tab) = selected_rect {
             ui.painter().rect_filled(
                 Rect::from_min_max(
@@ -517,7 +707,7 @@ impl SolarSoundApp {
                     pos2(tab.right() - 1.0, line.bottom() + 0.5),
                 ),
                 0.0,
-                BG,
+                bg(),
             );
         }
         ui.add_space(8.0);
@@ -566,7 +756,10 @@ impl SolarSoundApp {
                                 ("intensity", "Intensité selon le temps"),
                                 ("intensity_centered", "Intensité centrée et fine"),
                             ] {
-                                if ui.selectable_label(progress_style == value, label).clicked() {
+                                if ui
+                                    .selectable_label(progress_style == value, label)
+                                    .clicked()
+                                {
                                     progress_style = value.to_owned();
                                 }
                             }
@@ -585,14 +778,19 @@ impl SolarSoundApp {
                     let width = (ui.available_width() - 50.0 - 8.0).max(60.0);
                     ui.add_enabled_ui(normalizer.normalizer_enabled, |ui| {
                         let mut value = normalizer.normalizer_power;
-                        if style::slider_h(ui, &mut value, 0.0..=1.0, width, ACCENT, 4.0).changed() {
+                        if style::slider_h(ui, &mut value, 0.0..=1.0, width, accent(), 4.0)
+                            .changed()
+                        {
                             normalizer.normalizer_power = (value * 100.0).round() / 100.0;
                         }
                     });
                     ui.label(
-                        egui::RichText::new(format!("{:.0} %", normalizer.normalizer_power * 100.0))
-                            .font(FontId::monospace(12.0))
-                            .color(ACCENT),
+                        egui::RichText::new(format!(
+                            "{:.0} %",
+                            normalizer.normalizer_power * 100.0
+                        ))
+                        .font(FontId::monospace(12.0))
+                        .color(accent()),
                     );
                 });
                 ui.label(
@@ -660,7 +858,7 @@ impl SolarSoundApp {
                     "Cliquez sur une touche pour la modifier, puis appuyez sur la nouvelle combinaison.",
                 )
                 .size(11.0)
-                .color(TEXT_MUTED),
+                .color(text_muted()),
             );
 
             if let Some(conflict) = &self.settings.conflict {
@@ -671,8 +869,8 @@ impl SolarSoundApp {
                         .map_or(id, |candidate| candidate.label)
                 };
                 egui::Frame::none()
-                    .fill(HIGHLIGHT_BG)
-                    .stroke(Stroke::new(1.0, ACCENT))
+                    .fill(highlight_bg())
+                    .stroke(Stroke::new(1.0, accent()))
                     .rounding(6.0)
                     .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                     .show(ui, |ui| {
@@ -682,7 +880,7 @@ impl SolarSoundApp {
                                 combo_display(&conflict.combo),
                                 label_of(conflict.other)
                             ))
-                            .color(TEXT),
+                            .color(text_primary()),
                         );
                         ui.horizontal(|ui| {
                             if ui.button("Remplacer").clicked() {
@@ -721,19 +919,17 @@ impl SolarSoundApp {
                     ui,
                     &group.to_uppercase(),
                     style::bold_font(11.0),
-                    ACCENT,
+                    accent(),
                     1.5,
                 );
                 for candidate in rows {
                     let combo = map.get(candidate.id).cloned().unwrap_or_default();
                     let capturing = self.settings.capturing == Some(candidate.id);
                     let modified = combo != candidate.default;
-                    let (rect, row_response) = ui.allocate_exact_size(
-                        vec2(ui.available_width(), 38.0),
-                        Sense::hover(),
-                    );
+                    let (rect, row_response) =
+                        ui.allocate_exact_size(vec2(ui.available_width(), 38.0), Sense::hover());
                     if row_response.hovered() || capturing {
-                        ui.painter().rect_filled(rect, 6.0, BG_SECONDARY);
+                        ui.painter().rect_filled(rect, 6.0, bg_secondary());
                     }
                     // Libellé
                     let label_rect = Rect::from_min_size(
@@ -749,13 +945,17 @@ impl SolarSoundApp {
                         egui::Align2::LEFT_CENTER,
                         text,
                         FontId::proportional(13.0),
-                        if candidate.active { TEXT } else { TEXT_MUTED },
+                        if candidate.active {
+                            text_primary()
+                        } else {
+                            text_muted()
+                        },
                     );
                     if modified {
                         ui.painter().circle_filled(
                             pos2(rect.left() + 4.0, rect.center().y),
                             2.5,
-                            ACCENT,
+                            accent(),
                         );
                     }
                     // Boutons à droite
@@ -788,10 +988,7 @@ impl SolarSoundApp {
                             pos2(reset_rect.left(), reset_rect.top()),
                             pos2(clear_rect.right(), clear_rect.bottom()),
                         );
-                        if ui
-                            .put(cancel_rect, egui::Button::new("Annuler"))
-                            .clicked()
-                        {
+                        if ui.put(cancel_rect, egui::Button::new("Annuler")).clicked() {
                             cancel_capture = true;
                         }
                     } else {
@@ -826,7 +1023,7 @@ impl SolarSoundApp {
             if !any {
                 ui.label(
                     egui::RichText::new("Aucune action ne correspond à la recherche.")
-                        .color(TEXT_SECONDARY),
+                        .color(text_secondary()),
                 );
             }
         });
@@ -925,7 +1122,11 @@ impl SolarSoundApp {
                         .suffix(" s"),
                 );
             });
-            style::checkbox(ui, &mut startup_enabled, "Lancer SolarSound au démarrage de Windows");
+            style::checkbox(
+                ui,
+                &mut startup_enabled,
+                "Lancer SolarSound au démarrage de Windows",
+            );
             combo_label(ui, "Lecture automatique :");
             let mode_label = |mode: &str| match mode {
                 "mood" => "Jouer une humeur",
@@ -1014,6 +1215,15 @@ impl SolarSoundApp {
         if changed {
             self.session.resume_position_on_startup = resume;
             self.session.position_save_interval_seconds = interval;
+            if startup_enabled != self.session.startup_enabled {
+                // Inscrit (ou retire) SolarSound du démarrage de Windows.
+                if let Err(error) = solarsound::startup::set_launch_at_startup(startup_enabled) {
+                    self.error_message = Some(format!(
+                        "impossible de modifier le démarrage automatique : {error}"
+                    ));
+                    startup_enabled = self.session.startup_enabled;
+                }
+            }
             self.session.startup_enabled = startup_enabled;
             self.session.startup_mode = mode;
             self.session.startup_value = value;
@@ -1024,16 +1234,17 @@ impl SolarSoundApp {
     // --- Couleurs -------------------------------------------------------------
 
     fn color_presets(&self) -> Vec<(String, [[u8; 3]; 12])> {
-        let mut presets = vec![(
-            "Défaut".to_owned(),
-            COLOR_ROWS.map(|(_, _, color)| color),
-        )];
+        let mut presets = vec![("Défaut".to_owned(), COLOR_ROWS.map(|(_, _, color)| color))];
         if let Value::Object(stored) = &self.session.color_presets {
             for (name, value) in stored {
                 let mut colors = COLOR_ROWS.map(|(_, _, color)| color);
                 if let Value::Object(entries) = value {
                     for (index, (_, key, _)) in COLOR_ROWS.iter().enumerate() {
-                        if let Some(parsed) = entries.get(*key).and_then(Value::as_str).and_then(parse_hex) {
+                        if let Some(parsed) = entries
+                            .get(*key)
+                            .and_then(Value::as_str)
+                            .and_then(parse_hex)
+                        {
                             colors[index] = parsed;
                         }
                     }
@@ -1061,10 +1272,7 @@ impl SolarSoundApp {
                     .selected_text(current_preset.clone())
                     .show_ui(ui, |ui| {
                         for (name, _) in &presets {
-                            if ui
-                                .selectable_label(current_preset == *name, name)
-                                .clicked()
-                            {
+                            if ui.selectable_label(current_preset == *name, name).clicked() {
                                 apply = Some(name.clone());
                             }
                         }
@@ -1073,7 +1281,10 @@ impl SolarSoundApp {
                     apply = Some(current_preset.clone());
                 }
                 if ui
-                    .add_enabled(current_preset != "Défaut", egui::Button::new("Enregistrer"))
+                    .add_enabled(
+                        !is_builtin_preset(&current_preset),
+                        egui::Button::new("Enregistrer"),
+                    )
                     .clicked()
                 {
                     save_current = true;
@@ -1082,7 +1293,10 @@ impl SolarSoundApp {
                     save_as = true;
                 }
                 if ui
-                    .add_enabled(current_preset != "Défaut", egui::Button::new("Supprimer"))
+                    .add_enabled(
+                        !is_builtin_preset(&current_preset),
+                        egui::Button::new("Supprimer"),
+                    )
                     .clicked()
                 {
                     delete_current = true;
@@ -1091,14 +1305,16 @@ impl SolarSoundApp {
             ui.add_space(4.0);
             for (index, (label, _, _)) in COLOR_ROWS.iter().enumerate() {
                 ui.horizontal(|ui| {
-                    let (label_rect, _) =
-                        ui.allocate_exact_size(vec2(ui.available_width() * 0.48, 30.0), Sense::hover());
+                    let (label_rect, _) = ui.allocate_exact_size(
+                        vec2(ui.available_width() * 0.48, 30.0),
+                        Sense::hover(),
+                    );
                     ui.painter().text(
                         pos2(label_rect.left() + 8.0, label_rect.center().y),
                         egui::Align2::LEFT_CENTER,
                         *label,
                         FontId::proportional(12.0),
-                        TEXT,
+                        text_primary(),
                     );
                     ui.color_edit_button_srgb(&mut state.colors[index]);
                     let color = state.colors[index];
@@ -1108,7 +1324,7 @@ impl SolarSoundApp {
                             color[0], color[1], color[2]
                         ))
                         .font(FontId::monospace(10.0))
-                        .color(TEXT_SECONDARY),
+                        .color(text_secondary()),
                     );
                 });
             }
@@ -1151,7 +1367,7 @@ impl SolarSoundApp {
                         }
                     });
                 });
-            if confirm && !name.trim().is_empty() && name.trim() != "Défaut" {
+            if confirm && !name.trim().is_empty() && !is_builtin_preset(name.trim()) {
                 let name = name.trim().to_owned();
                 self.store_color_preset(&name);
                 self.settings.color_preset = name;
@@ -1187,7 +1403,10 @@ impl SolarSoundApp {
     fn draw_settings_fonts(&mut self, ui: &mut Ui) {
         let state = &mut self.settings;
         page(ui, |ui| {
-            for (title, is_mono) in [("POLICE PRINCIPALE", false), ("POLICE MONOSPACE (temps, données)", true)] {
+            for (title, is_mono) in [
+                ("POLICE PRINCIPALE", false),
+                ("POLICE MONOSPACE (temps, données)", true),
+            ] {
                 style::group_box(ui, title, |ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     let (family, size) = if is_mono {
@@ -1210,10 +1429,8 @@ impl SolarSoundApp {
                     ui.columns(2, |columns| {
                         combo_label(&mut columns[0], "Taille :");
                         let width = columns[1].available_width();
-                        columns[1].add_sized(
-                            [width, 28.0],
-                            egui::DragValue::new(size).range(8..=28),
-                        );
+                        columns[1]
+                            .add_sized([width, 28.0], egui::DragValue::new(size).range(8..=28));
                     });
                     let preview = if is_mono {
                         "0:00:00.000   44100 Hz   5.1   1.00x"
@@ -1221,7 +1438,7 @@ impl SolarSoundApp {
                         "AaBbCcDd 123 — SolarSound"
                     };
                     egui::Frame::none()
-                        .fill(BG_SECONDARY)
+                        .fill(bg_secondary())
                         .rounding(6.0)
                         .inner_margin(egui::Margin::symmetric(10.0, 8.0))
                         .show(ui, |ui| {
@@ -1229,13 +1446,16 @@ impl SolarSoundApp {
                             ui.label(
                                 egui::RichText::new(preview)
                                     .size(*size as f32)
-                                    .color(if is_mono { TEXT_SECONDARY } else { ACCENT }),
+                                    .color(if is_mono { text_secondary() } else { accent() }),
                             );
                         });
                 });
             }
             if ui
-                .add_sized([ui.available_width(), 30.0], egui::Button::new("Polices par défaut"))
+                .add_sized(
+                    [ui.available_width(), 30.0],
+                    egui::Button::new("Polices par défaut"),
+                )
                 .clicked()
             {
                 state.font_family = "Segoe UI".to_owned();
@@ -1261,11 +1481,11 @@ impl SolarSoundApp {
                         "Ces dossiers sont utilisés pour élargir la recherche aux fichiers non encore ajoutés à une playlist, et pour retrouver les pistes déplacées ou renommées depuis l'onglet \"Mes Playlists\".",
                     )
                     .size(11.0)
-                    .color(TEXT_SECONDARY),
+                    .color(text_secondary()),
                 );
                 egui::Frame::none()
-                    .fill(BG_LIST)
-                    .stroke(Stroke::new(1.0, BORDER))
+                    .fill(bg_list())
+                    .stroke(Stroke::new(1.0, border()))
                     .rounding(8.0)
                     .show(ui, |ui| {
                         ui.set_min_size(vec2(ui.available_width(), 200.0));
@@ -1281,21 +1501,21 @@ impl SolarSoundApp {
                                         Sense::click(),
                                     );
                                     if selected {
-                                        ui.painter().rect_filled(rect, 0.0, HIGHLIGHT_BG);
+                                        ui.painter().rect_filled(rect, 0.0, highlight_bg());
                                     } else if response.hovered() {
-                                        ui.painter().rect_filled(rect, 0.0, BG_SECONDARY);
+                                        ui.painter().rect_filled(rect, 0.0, bg_secondary());
                                     }
                                     ui.painter().hline(
                                         rect.x_range(),
                                         rect.bottom() - 0.5,
-                                        Stroke::new(1.0, BG_SECONDARY),
+                                        Stroke::new(1.0, bg_secondary()),
                                     );
                                     ui.painter().text(
                                         pos2(rect.left() + 14.0, rect.center().y),
                                         egui::Align2::LEFT_CENTER,
                                         folder.display().to_string(),
                                         FontId::proportional(13.0),
-                                        if selected { ACCENT } else { TEXT },
+                                        if selected { accent() } else { text_primary() },
                                     );
                                     if response.clicked() {
                                         select_folder = Some(index);
@@ -1371,7 +1591,7 @@ impl SolarSoundApp {
                     ui.label(egui::RichText::new(summary).color(if failed {
                         Color32::from_rgb(255, 155, 125)
                     } else {
-                        TEXT_SECONDARY
+                        text_secondary()
                     }));
                     if !details.is_empty() {
                         ui.collapsing("Détails de l'indexation", |ui| {
@@ -1406,7 +1626,11 @@ impl SolarSoundApp {
             ui.horizontal(|ui| {
                 combo_label(ui, "Langue de l'interface :");
                 egui::ComboBox::from_id_salt("ui-language")
-                    .selected_text(if language == "en" { "English" } else { "Français" })
+                    .selected_text(if language == "en" {
+                        "English"
+                    } else {
+                        "Français"
+                    })
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut language, "fr".to_owned(), "Français");
                         ui.selectable_value(&mut language, "en".to_owned(), "English");
@@ -1450,8 +1674,20 @@ fn combo_display(combo: &str) -> String {
 /// Touche(s) affichée(s) comme des « keycaps ».
 fn paint_shortcut_chip(ui: &Ui, rect: Rect, combo: &str, capturing: bool, hovered: bool) {
     let painter = ui.painter();
-    let stroke = if capturing || hovered { ACCENT } else { BORDER_BRIGHT };
-    painter.rect_filled(rect, 6.0, if capturing { HIGHLIGHT_BG } else { BG_SECONDARY });
+    let stroke = if capturing || hovered {
+        accent()
+    } else {
+        border_bright()
+    };
+    painter.rect_filled(
+        rect,
+        6.0,
+        if capturing {
+            highlight_bg()
+        } else {
+            bg_secondary()
+        },
+    );
     painter.rect_stroke(rect, 6.0, Stroke::new(1.0, stroke));
     if capturing {
         let dots = ".".repeat(((ui.input(|input| input.time) * 2.0) as usize % 3) + 1);
@@ -1460,7 +1696,7 @@ fn paint_shortcut_chip(ui: &Ui, rect: Rect, combo: &str, capturing: bool, hovere
             egui::Align2::CENTER_CENTER,
             format!("Appuyez sur la combinaison{dots}"),
             FontId::proportional(12.0),
-            ACCENT,
+            accent(),
         );
         return;
     }
@@ -1470,7 +1706,7 @@ fn paint_shortcut_chip(ui: &Ui, rect: Rect, combo: &str, capturing: bool, hovere
             egui::Align2::CENTER_CENTER,
             "Non assigné",
             FontId::proportional(12.0),
-            TEXT_MUTED,
+            text_muted(),
         );
         return;
     }
@@ -1478,7 +1714,7 @@ fn paint_shortcut_chip(ui: &Ui, rect: Rect, combo: &str, capturing: bool, hovere
     let font = FontId::proportional(12.0);
     let caps: Vec<_> = parts
         .iter()
-        .map(|part| painter.layout_no_wrap(part.clone(), font.clone(), TEXT))
+        .map(|part| painter.layout_no_wrap(part.clone(), font.clone(), text_primary()))
         .collect();
     let total: f32 = caps.iter().map(|g| g.size().x + 16.0).sum::<f32>()
         + (caps.len().saturating_sub(1)) as f32 * 14.0;
@@ -1486,12 +1722,12 @@ fn paint_shortcut_chip(ui: &Ui, rect: Rect, combo: &str, capturing: bool, hovere
     for (index, galley) in caps.into_iter().enumerate() {
         let width = galley.size().x + 16.0;
         let cap = Rect::from_min_size(pos2(x, rect.center().y - 11.0), vec2(width, 22.0));
-        painter.rect_filled(cap, 4.0, BG_LIST);
-        painter.rect_stroke(cap, 4.0, Stroke::new(1.0, BORDER_BRIGHT));
+        painter.rect_filled(cap, 4.0, bg_list());
+        painter.rect_stroke(cap, 4.0, Stroke::new(1.0, border_bright()));
         painter.galley(
             pos2(cap.left() + 8.0, cap.center().y - galley.size().y / 2.0),
             galley,
-            TEXT,
+            text_primary(),
         );
         x += width;
         if index + 1 < parts.len() {
@@ -1500,7 +1736,7 @@ fn paint_shortcut_chip(ui: &Ui, rect: Rect, combo: &str, capturing: bool, hovere
                 egui::Align2::CENTER_CENTER,
                 "+",
                 FontId::proportional(11.0),
-                TEXT_MUTED,
+                text_muted(),
             );
             x += 14.0;
         }
@@ -1510,6 +1746,75 @@ fn paint_shortcut_chip(ui: &Ui, rect: Rect, combo: &str, capturing: bool, hovere
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn color_rows_default_to_the_default_palette() {
+        for (index, (_, _, color)) in COLOR_ROWS.iter().enumerate() {
+            assert_eq!(
+                *color,
+                super::super::DEFAULT_PALETTE[index],
+                "ligne {index}"
+            );
+        }
+    }
+
+    #[test]
+    fn colors_round_trip_through_the_session_with_python_keys() {
+        let mut colors = super::super::DEFAULT_PALETTE;
+        colors[3] = [0x12, 0xab, 0xef];
+        let stored = colors_to_session(&colors);
+        assert_eq!(stored["accent"], "#12abef");
+        assert_eq!(stored["bg_main"], "#0f0d0a");
+        assert_eq!(colors_from_session(&stored), colors);
+        // Session vide ou valeurs invalides : couleurs par défaut.
+        assert_eq!(
+            colors_from_session(&serde_json::json!({})),
+            super::super::DEFAULT_PALETTE
+        );
+        assert_eq!(
+            colors_from_session(&serde_json::json!({"accent": "rouge", "text_primary": 3})),
+            super::super::DEFAULT_PALETTE
+        );
+    }
+
+    #[test]
+    fn current_colors_select_the_matching_preset() {
+        let mut session = SessionState::default();
+        let mut sunset = super::super::DEFAULT_PALETTE;
+        sunset[3] = [255, 80, 40];
+        session.color_presets =
+            serde_json::json!({ "Coucher de soleil": colors_to_session(&sunset) });
+        assert_eq!(
+            preset_name_for(&session, &super::super::DEFAULT_PALETTE),
+            "Défaut"
+        );
+        assert_eq!(preset_name_for(&session, &sunset), "Coucher de soleil");
+        let mut other = sunset;
+        other[0] = [1, 2, 3];
+        assert_eq!(preset_name_for(&session, &other), CUSTOM_PRESET);
+        assert!(is_builtin_preset(CUSTOM_PRESET) && !is_builtin_preset("Coucher de soleil"));
+    }
+
+    #[test]
+    fn font_settings_round_trip_and_stay_in_range() {
+        let fonts = style::FontSettings {
+            family: "Calibri".to_owned(),
+            size: 15,
+            mono_family: "Courier New".to_owned(),
+            mono_size: 10,
+        };
+        assert_eq!(
+            style::FontSettings::from_session(&fonts.to_session()),
+            fonts
+        );
+        assert_eq!(
+            style::FontSettings::from_session(&serde_json::json!({})),
+            style::FontSettings::default()
+        );
+        let clamped =
+            style::FontSettings::from_session(&serde_json::json!({"size": 500, "mono_size": 1}));
+        assert_eq!((clamped.size, clamped.mono_size), (28, 8));
+    }
 
     #[test]
     fn combos_round_trip_with_python_names() {
