@@ -29,6 +29,14 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
 ] }
 
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true
+
 # Les dépendances (décodeurs MP3/FLAC…) sont optimisées même en build debug :
 # sans cela, l'analyse d'une piste prend plusieurs dizaines de secondes.
 [profile.dev]

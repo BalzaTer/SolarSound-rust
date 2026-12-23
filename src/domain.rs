@@ -178,6 +178,8 @@ pub struct SessionState {
     pub color_presets: Value,
     #[serde(default = "empty_object")]
     pub font_cfg: Value,
+    #[serde(default = "empty_object")]
+    pub karaoke_config: Value,
     #[serde(default = "default_true")]
     pub visualizer_enabled: bool,
     #[serde(default)]
@@ -222,6 +224,7 @@ impl Default for SessionState {
             colors: empty_object(),
             color_presets: empty_object(),
             font_cfg: empty_object(),
+            karaoke_config: empty_object(),
             visualizer_enabled: true,
             startup_enabled: false,
             startup_mode: default_startup_mode(),

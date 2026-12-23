@@ -1,4 +1,6 @@
 #![forbid(unsafe_code)]
+// En release sous Windows : pas de fenêtre de console derrière l'application.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod ui;
 

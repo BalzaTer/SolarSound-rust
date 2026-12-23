@@ -437,7 +437,7 @@ impl SettingsUi {
     }
 }
 
-const SUB_TABS: [(&str, &str, &[u8]); 7] = [
+const SUB_TABS: [(&str, &str, &[u8]); 8] = [
     (
         "Audio",
         "settings-audio.svg",
@@ -472,6 +472,11 @@ const SUB_TABS: [(&str, &str, &[u8]); 7] = [
         "Langue",
         "settings-language.svg",
         include_bytes!("../../assets/icons/langue.svg"),
+    ),
+    (
+        "Karaoké",
+        "settings-karaoke.svg",
+        include_bytes!("../../assets/icons/paroles.svg"),
     ),
 ];
 
@@ -719,7 +724,30 @@ impl SolarSoundApp {
             3 => self.draw_settings_colors(ui),
             4 => self.draw_settings_fonts(ui),
             5 => self.draw_settings_library(ui),
-            _ => self.draw_settings_language(ui),
+            6 => self.draw_settings_language(ui),
+            _ => self.draw_settings_karaoke(ui),
+        }
+    }
+
+    fn draw_settings_karaoke(&mut self, ui: &mut Ui) {
+        let mut config = self.karaoke.config;
+        let mut changed = false;
+        let mut open = false;
+        egui::ScrollArea::vertical()
+            .id_salt("settings-karaoke")
+            .show(ui, |ui| {
+                page(ui, |ui| {
+                    style::group_box(ui, "ANIMATION DU KARAOKÉ", |ui| {
+                        changed = super::karaoke::settings_controls(ui, &mut config);
+                    });
+                    open = ui.button("Voir en plein écran").clicked();
+                });
+            });
+        if changed {
+            self.set_karaoke_config(config);
+        }
+        if open {
+            self.open_karaoke(ui.ctx());
         }
     }
 

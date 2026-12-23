@@ -21,6 +21,7 @@ use solarsound::persistence::{save_playlists, AppPersistence, LoadedAppState};
 use solarsound::player::{PlaybackState, PlayerController, PlayerEvent};
 use solarsound::spectrum::{SpectrumAnalyzer, WINDOW_SIZE};
 
+mod karaoke;
 mod lyrics;
 mod panels;
 mod playlists;
@@ -70,7 +71,7 @@ static PALETTE: [AtomicU32; 12] = [
     AtomicU32::new(pack_color(DEFAULT_PALETTE[11])),
 ];
 
-pub fn palette_rgb(index: usize) -> [u8; 3] {
+fn palette_rgb(index: usize) -> [u8; 3] {
     let packed = PALETTE[index].load(Ordering::Relaxed);
     [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8]
 }
@@ -1245,6 +1246,7 @@ pub struct SolarSoundApp {
     applied_fonts: style::FontSettings,
     playlists_ui: playlists::PlaylistsUi,
     lyrics: lyrics::LyricsUi,
+    karaoke: karaoke::Karaoke,
     window_title: String,
 }
 
@@ -1547,6 +1549,7 @@ impl SolarSoundApp {
             applied_fonts: font_settings.clone(),
             playlists_ui,
             lyrics: lyrics::LyricsUi::default(),
+            karaoke: karaoke::Karaoke::new(&session_for_theme.karaoke_config),
             window_title: String::new(),
         };
         app.request_track_metadata(app.playlist.clone());
@@ -3456,8 +3459,9 @@ impl SolarSoundApp {
             .clamp(0.0, 4.0);
         self.visual_updated = Some(now);
 
-        let playing =
-            self.session.visualizer_enabled && self.playback_state == PlaybackState::Playing;
+        // Le karaoké suit le rythme même si l'animation solaire est désactivée.
+        let playing = (self.session.visualizer_enabled || self.karaoke.open)
+            && self.playback_state == PlaybackState::Playing;
         let target = if playing {
             match self.player.visual_tap().latest(&mut self.spectrum_samples) {
                 Some(sample_rate) => {
@@ -4783,11 +4787,14 @@ impl eframe::App for SolarSoundApp {
         let hovering_files = context.input(|input| !input.raw.hovered_files.is_empty());
 
         // En plein écran, Échap, Espace, flèches… sont gérés par l'écran vidéo.
+        self.handle_karaoke_escape(context);
         if !self.video_fullscreen {
             self.handle_shortcuts(context);
         }
         if self.video_fullscreen {
             self.draw_video_fullscreen(context);
+        } else if self.karaoke.open {
+            self.draw_karaoke(context);
         } else {
             egui::TopBottomPanel::top("menu-bar")
                 .frame(
@@ -4847,7 +4854,7 @@ impl eframe::App for SolarSoundApp {
             context.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
-        if !self.video_fullscreen {
+        if !self.video_fullscreen && !self.karaoke.open {
             self.capture_window_state(context);
         }
         self.save_session_if_needed(false);
