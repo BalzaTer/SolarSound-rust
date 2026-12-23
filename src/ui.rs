@@ -70,7 +70,7 @@ static PALETTE: [AtomicU32; 12] = [
     AtomicU32::new(pack_color(DEFAULT_PALETTE[11])),
 ];
 
-fn palette_rgb(index: usize) -> [u8; 3] {
+pub fn palette_rgb(index: usize) -> [u8; 3] {
     let packed = PALETTE[index].load(Ordering::Relaxed);
     [(packed >> 16) as u8, (packed >> 8) as u8, packed as u8]
 }
