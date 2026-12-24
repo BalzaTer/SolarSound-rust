@@ -196,7 +196,7 @@ type CoverRequest = (u64, Option<PathBuf>, Vec<PathBuf>);
 type CoverReply = (u64, Option<solarsound::metadata::CoverArtThumbnail>);
 
 #[derive(Default)]
-struct Covers {
+pub(super) struct Covers {
     /// clé → `None` tant que le chargement est en cours ou sans pochette.
     textures: HashMap<u64, Option<TextureHandle>>,
     worker: Option<(Sender<CoverRequest>, Receiver<CoverReply>)>,
@@ -204,7 +204,7 @@ struct Covers {
 
 impl Covers {
     /// Rend la pochette si elle est prête, sinon la demande au thread de fond.
-    fn get(&mut self, playlist: &CustomPlaylist) -> Option<TextureHandle> {
+    pub(super) fn get(&mut self, playlist: &CustomPlaylist) -> Option<TextureHandle> {
         let mut hasher = DefaultHasher::new();
         playlist.id.hash(&mut hasher);
         playlist.cover_path.hash(&mut hasher);
@@ -234,7 +234,7 @@ impl Covers {
         None
     }
 
-    fn poll(&mut self, context: &egui::Context) {
+    pub(super) fn poll(&mut self, context: &egui::Context) {
         let Some((_, replies)) = &self.worker else {
             return;
         };
@@ -315,7 +315,7 @@ pub(super) struct PlaylistsUi {
     /// Les raccourcis (Suppr, Ctrl+D…) n'agissent que si la colonne de gauche
     /// a été cliquée en dernier, comme le « focus » Qt.
     focused: bool,
-    covers: Covers,
+    pub(super) covers: Covers,
     dialog: Option<Dialog>,
     job: Option<Job>,
 }
@@ -412,7 +412,7 @@ fn elided(ui: &Ui, pos: egui::Pos2, width: f32, text: &str, font: FontId, color:
 }
 
 /// Pochette (texture) ou SVG par défaut.
-fn paint_cover(ui: &Ui, rect: Rect, texture: Option<&TextureHandle>) {
+pub(super) fn paint_cover(ui: &Ui, rect: Rect, texture: Option<&TextureHandle>) {
     match texture {
         Some(texture) => egui::Image::from_texture(texture).paint_at(ui, rect),
         None => svg_image(

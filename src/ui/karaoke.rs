@@ -26,6 +26,8 @@ const TEXT_PIXELS: f32 = 84.0;
 #[serde(default)]
 pub(super) struct Config {
     pub text_size: f32,
+    /// Taille des lignes avant et après, par rapport à la ligne en cours.
+    pub other_size: f32,
     pub veil: f32,
     pub roll_speed: f32,
     pub flash: f32,
@@ -42,6 +44,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             text_size: 1.0,
+            other_size: 0.65,
             veil: 1.0,
             roll_speed: 1.0,
             flash: 0.25,
@@ -87,6 +90,12 @@ pub(super) fn settings_controls(ui: &mut egui::Ui, config: &mut Config) -> bool 
                 ui.end_row();
             };
             percent("Taille du texte", &mut config.text_size, 60.0, 180.0);
+            percent(
+                "Taille des autres lignes",
+                &mut config.other_size,
+                30.0,
+                100.0,
+            );
             percent("Fond derrière le texte", &mut config.veil, 0.0, 130.0);
             percent(
                 "Vitesse de la roulette",
@@ -675,7 +684,8 @@ impl SolarSoundApp {
                     }
                 };
                 let focus = |index: usize| (1.0 - (index as f32 - roll).abs()).clamp(0.0, 1.0);
-                let scale_of = |index: usize| base * (0.64 + 0.36 * focus(index));
+                let other = config.other_size.clamp(0.3, 1.0);
+                let scale_of = |index: usize| base * (other + (1.0 - other) * focus(index));
                 let wrap = w * 0.9;
                 // Les lignes sont empilées selon leur vraie hauteur : une phrase
                 // sur deux rangées ne recouvre pas ses voisines.

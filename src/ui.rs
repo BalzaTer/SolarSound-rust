@@ -1,4 +1,5 @@
 use std::collections::hash_map::RandomState;
+use tracks::TrackMetadataLoader;
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
 use std::io;
@@ -25,7 +26,9 @@ mod karaoke;
 mod lyrics;
 mod panels;
 mod playlists;
+mod preview;
 mod settings;
+mod tracks;
 mod style;
 mod video;
 
@@ -284,28 +287,12 @@ struct LibraryIndexResult {
     error_details: Vec<String>,
 }
 
-enum TrackMetadataRequest {
-    Load(PathBuf),
-    Shutdown,
-}
-
-struct TrackMetadataEvent {
-    path: PathBuf,
-    result: Result<LoadedTrackMetadata, String>,
-}
-
 #[derive(Clone, Debug, Default)]
 struct TrackDisplayMetadata {
     title: String,
     artist: String,
     album: String,
     duration: Option<Duration>,
-}
-
-struct LoadedTrackMetadata {
-    display: TrackDisplayMetadata,
-    cover_thumbnail: Option<solarsound::metadata::CoverArtThumbnail>,
-    cover_error: Option<String>,
 }
 
 struct CachedTrackMetadata {
@@ -318,7 +305,7 @@ struct CachedTrackMetadata {
 enum SearchAction {
     PlayTrack(Track),
     PlayCollection { label: String, tracks: Vec<Track> },
-    OpenPlaylist(String),
+    PlayPlaylist(String),
 }
 
 #[derive(Clone, Debug)]
@@ -338,89 +325,6 @@ impl From<AudioMetadata> for TrackDisplayMetadata {
             duration: Duration::try_from_secs_f64(metadata.duration_seconds)
                 .ok()
                 .filter(|duration| !duration.is_zero()),
-        }
-    }
-}
-
-fn load_track_metadata(path: &Path) -> io::Result<LoadedTrackMetadata> {
-    let metadata = read_audio_metadata(path)?;
-    let (cover_thumbnail, cover_error) = match metadata.cover_art.as_deref() {
-        Some(bytes) => match decode_cover_art_thumbnail(bytes) {
-            Ok(thumbnail) => (Some(thumbnail), None),
-            Err(error) => (None, Some(error.to_string())),
-        },
-        None => (None, None),
-    };
-
-    Ok(LoadedTrackMetadata {
-        display: TrackDisplayMetadata::from(metadata),
-        cover_thumbnail,
-        cover_error,
-    })
-}
-
-struct TrackMetadataLoader {
-    requests: mpsc::Sender<TrackMetadataRequest>,
-    events: Receiver<TrackMetadataEvent>,
-    cancel: Arc<AtomicBool>,
-    worker: Option<JoinHandle<()>>,
-}
-
-impl TrackMetadataLoader {
-    fn new() -> io::Result<Self> {
-        let (request_sender, request_receiver) = mpsc::channel();
-        let (event_sender, events) = mpsc::channel();
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
-        let worker = thread::Builder::new()
-            .name("solarsound-track-metadata".to_owned())
-            .spawn(move || {
-                while let Ok(request) = request_receiver.recv() {
-                    match request {
-                        TrackMetadataRequest::Shutdown => break,
-                        TrackMetadataRequest::Load(path) => {
-                            if worker_cancel.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let result =
-                                load_track_metadata(&path).map_err(|error| error.to_string());
-                            if worker_cancel.load(Ordering::Acquire)
-                                || event_sender
-                                    .send(TrackMetadataEvent { path, result })
-                                    .is_err()
-                            {
-                                break;
-                            }
-                        }
-                    }
-                }
-            })?;
-
-        Ok(Self {
-            requests: request_sender,
-            events,
-            cancel,
-            worker: Some(worker),
-        })
-    }
-
-    fn request(&self, path: PathBuf) -> io::Result<()> {
-        self.requests
-            .send(TrackMetadataRequest::Load(path))
-            .map_err(|error| io::Error::other(error.to_string()))
-    }
-}
-
-impl Drop for TrackMetadataLoader {
-    fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Release);
-        let _ = self.requests.send(TrackMetadataRequest::Shutdown);
-        if self
-            .worker
-            .take()
-            .is_some_and(|worker| worker.join().is_err())
-        {
-            eprintln!("le thread de métadonnées SolarSound s’est terminé anormalement");
         }
     }
 }
@@ -1179,6 +1083,8 @@ pub struct SolarSoundApp {
     track_metadata_loader: TrackMetadataLoader,
     track_metadata: HashMap<PathBuf, Result<CachedTrackMetadata, String>>,
     pending_track_metadata: HashSet<PathBuf>,
+    /// Une texture par pochette différente, partagée entre les pistes.
+    cover_textures: HashMap<u64, egui::TextureHandle>,
     /// Intensité de la piste en cours (barre de progression « intensité »).
     timeline_levels: Vec<f32>,
     timeline_cache: HashMap<PathBuf, TimelineAnalysis>,
@@ -1247,6 +1153,9 @@ pub struct SolarSoundApp {
     playlists_ui: playlists::PlaylistsUi,
     lyrics: lyrics::LyricsUi,
     karaoke: karaoke::Karaoke,
+    preview: preview::Preview,
+    /// Emplacement de la liste de résultats, pour la garder ouverte au clic.
+    search_popup: Option<egui::Rect>,
     window_title: String,
 }
 
@@ -1444,7 +1353,11 @@ impl SolarSoundApp {
 
         let (playback_order, loop_mode) = playback_modes(&bootstrap.session);
         let player = PlayerController::new()?;
-        let track_metadata_loader = TrackMetadataLoader::new()?;
+        let track_metadata_loader = TrackMetadataLoader::new(
+            solarsound::paths::user_data_dir()
+                .ok()
+                .map(|dir| dir.join("metadata_cache")),
+        )?;
         let volume = python_volume_to_gain(bootstrap.session.volume);
         let spatial_config = SpatialConfig::from_session_json(&bootstrap.session.spatial_config);
         let playlist: Vec<PathBuf> = bootstrap
@@ -1489,6 +1402,7 @@ impl SolarSoundApp {
             playlist,
             track_metadata_loader,
             track_metadata: HashMap::new(),
+            cover_textures: HashMap::new(),
             pending_track_metadata: HashSet::new(),
             timeline_levels: Vec::new(),
             timeline_cache: HashMap::new(),
@@ -1550,6 +1464,8 @@ impl SolarSoundApp {
             playlists_ui,
             lyrics: lyrics::LyricsUi::default(),
             karaoke: karaoke::Karaoke::new(&session_for_theme.karaoke_config),
+            preview: preview::Preview::default(),
+            search_popup: None,
             window_title: String::new(),
         };
         app.request_track_metadata(app.playlist.clone());
@@ -2168,22 +2084,29 @@ impl SolarSoundApp {
         loop {
             match self.track_metadata_loader.events.try_recv() {
                 Ok(event) => {
-                    self.pending_track_metadata.remove(&event.path);
-                    if !self.playlist.contains(&event.path) {
-                        continue;
+                    let pending = matches!(&event.result, Ok(loaded) if loaded.cover_pending);
+                    if !pending {
+                        self.pending_track_metadata.remove(&event.path);
                     }
-                    let texture_name = format!("track-cover-{}", event.path.display());
+                    let textures = &mut self.cover_textures;
                     let result = event.result.map(|loaded| {
-                        let cover = loaded.cover_thumbnail.map(|thumbnail| {
-                            context.load_texture(
-                                texture_name,
-                                egui::ColorImage::from_rgba_unmultiplied(
-                                    thumbnail.size,
-                                    &thumbnail.rgba,
-                                ),
-                                egui::TextureOptions::LINEAR,
-                            )
-                        });
+                        let cover = loaded.cover_key.zip(loaded.cover_thumbnail).map(
+                            |(key, thumbnail)| {
+                                textures
+                                    .entry(key)
+                                    .or_insert_with(|| {
+                                        context.load_texture(
+                                            format!("track-cover-{key}"),
+                                            egui::ColorImage::from_rgba_unmultiplied(
+                                                thumbnail.size,
+                                                &thumbnail.rgba,
+                                            ),
+                                            egui::TextureOptions::LINEAR,
+                                        )
+                                    })
+                                    .clone()
+                            },
+                        );
                         CachedTrackMetadata {
                             display: loaded.display,
                             cover,
@@ -3023,12 +2946,16 @@ impl SolarSoundApp {
             self.search_results_dirty = false;
         }
         if self.search_results_cache.is_empty() {
+            self.search_popup = None;
             return;
         }
 
+        let covers = self.search_covers(ctx);
         let mut selected_action = None;
         let results = &self.search_results_cache;
-        egui::Area::new(egui::Id::new("global-search-results"))
+        let mut hover = None;
+        let preview = &self.preview;
+        let area = egui::Area::new(egui::Id::new("global-search-results"))
             .order(egui::Order::Foreground)
             .fixed_pos(egui::pos2(search_rect.left(), search_rect.bottom() + 2.0))
             .show(ctx, |ui| {
@@ -3039,7 +2966,7 @@ impl SolarSoundApp {
                         .max_height(300.0)
                         .show(ui, |ui| {
                             let mut active_section = None;
-                            for result in results {
+                            for (result, cover) in results.iter().zip(&covers) {
                                 if active_section != Some(result.section) {
                                     if active_section.is_some() {
                                         ui.separator();
@@ -3056,16 +2983,98 @@ impl SolarSoundApp {
                                 } else {
                                     format!("{}  ·  {}", result.title, result.detail)
                                 };
-                                if ui.selectable_label(false, label).clicked() {
-                                    selected_action = Some(result.action.clone());
-                                }
+                                let track = match &result.action {
+                                    SearchAction::PlayTrack(track) => Some(track),
+                                    _ => None,
+                                };
+                                ui.horizontal(|ui| {
+                                    let side = egui::vec2(32.0, 32.0);
+                                    let (art, art_response) =
+                                        ui.allocate_exact_size(side, egui::Sense::click());
+                                    playlists::paint_cover(ui, art, cover.as_ref());
+                                    let response =
+                                        art_response.union(ui.selectable_label(false, label));
+                                    if response.clicked() {
+                                        selected_action = Some(result.action.clone());
+                                    }
+                                    let Some(track) = track else {
+                                        return;
+                                    };
+                                    if response.hovered() {
+                                        hover =
+                                            Some((PathBuf::from(&track.path), track.duration));
+                                    }
+                                    if preview.is_playing(&track.path) {
+                                        let (bars, _) = ui.allocate_exact_size(
+                                            egui::vec2(18.0, 14.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        preview::paint_bars(ui, bars);
+                                    }
+                                });
                             }
                         });
                 });
             });
 
+        self.search_popup = Some(area.response.rect);
+        self.preview.hover_now = hover;
         if let Some(action) = selected_action {
+            self.stop_preview(true);
+            self.search_popup = None;
             self.activate_search_result(action);
+        }
+    }
+
+    /// La vignette de chaque résultat, dans l'ordre. Ce qui n'est pas encore
+    /// chargé est demandé et apparaîtra ensuite.
+    fn search_covers(&mut self, context: &egui::Context) -> Vec<Option<egui::TextureHandle>> {
+        let mut missing = Vec::new();
+        let mut covers = Vec::new();
+        self.playlists_ui.covers.poll(context);
+        for result in &self.search_results_cache {
+            let tracks = match &result.action {
+                SearchAction::PlayTrack(track) => std::slice::from_ref(track),
+                SearchAction::PlayCollection { tracks, .. } => tracks.as_slice(),
+                SearchAction::PlayPlaylist(id) => {
+                    let playlist = self.custom_playlists.playlists.iter().find(|p| &p.id == id);
+                    covers.push(playlist.and_then(|p| self.playlists_ui.covers.get(p)));
+                    continue;
+                }
+            };
+            let cover = tracks.iter().find_map(|track| {
+                match self.track_metadata.get(Path::new(&track.path)) {
+                    Some(Ok(metadata)) => metadata.cover.clone(),
+                    Some(Err(_)) => None,
+                    None => {
+                        missing.push(PathBuf::from(&track.path));
+                        None
+                    }
+                }
+            });
+            covers.push(cover);
+        }
+        self.request_track_metadata(missing);
+        covers
+    }
+
+    /// Ajoute les pistes à la playlist générale (sans la remplacer) et lance
+    /// la première.
+    fn play_in_queue(&mut self, tracks: &[Track], label: &str) {
+        let availability = available_playlist_paths(tracks);
+        let Some(first) = availability.paths.first().cloned() else {
+            self.error_message = Some(format!("aucune piste disponible dans « {label} »"));
+            return;
+        };
+        let new: Vec<PathBuf> = availability
+            .paths
+            .into_iter()
+            .filter(|path| !self.playlist.contains(path))
+            .collect();
+        self.add_files(new);
+        if let Some(index) = self.playlist.iter().position(|item| item == &first) {
+            self.selected_tab = 0;
+            self.play_index(index);
         }
     }
 
@@ -3097,23 +3106,20 @@ impl SolarSoundApp {
                 self.play_index(index);
             }
             SearchAction::PlayCollection { label, tracks } => {
-                self.play_track_collection(&tracks, &label);
+                self.play_in_queue(&tracks, &label);
             }
-            SearchAction::OpenPlaylist(id) => {
-                if self
+            SearchAction::PlayPlaylist(id) => {
+                let Some(playlist) = self
                     .custom_playlists
                     .playlists
                     .iter()
-                    .any(|playlist| playlist.id == id)
-                {
-                    self.selected_tab = 2;
-                    self.selected_custom_playlist_id = Some(id);
-                    self.selected_custom_folder_id = None;
-                    self.mark_session_dirty();
-                } else {
+                    .find(|playlist| playlist.id == id)
+                else {
                     self.error_message = Some("la playlist trouvée n’existe plus".to_owned());
                     return;
-                }
+                };
+                let (tracks, name) = (playlist.tracks.clone(), playlist.name.clone());
+                self.play_in_queue(&tracks, &name);
             }
         }
         self.search_text.clear();
@@ -3234,7 +3240,7 @@ impl SolarSoundApp {
                         if !self.search_text.is_empty()
                             && ui
                                 .add(
-                                    egui::Button::new("✕")
+                                    egui::Button::new("×")
                                         .frame(false)
                                         .min_size(egui::vec2(16.0, 16.0)),
                                 )
@@ -3263,10 +3269,19 @@ impl SolarSoundApp {
                 search_has_focus = inner.inner.has_focus() || focused;
             });
         });
-        if search_has_focus && !self.search_text.trim().is_empty() {
-            if let Some(search_rect) = search_rect {
-                self.draw_search_results(ui.ctx(), search_rect);
-            }
+        // Cliquer dans la liste enlève le focus au champ dès l'appui : on la
+        // garde tant que la souris est dessus, sinon le clic serait perdu.
+        let over_popup = self.search_popup.is_some_and(|popup| {
+            ui.ctx()
+                .input(|input| input.pointer.latest_pos())
+                .is_some_and(|pointer| popup.expand(4.0).contains(pointer))
+        });
+        let popup = search_rect.filter(|_| {
+            (search_has_focus || over_popup) && !self.search_text.trim().is_empty()
+        });
+        match popup {
+            Some(search_rect) => self.draw_search_results(ui.ctx(), search_rect),
+            None => self.search_popup = None,
         }
     }
 
@@ -4557,7 +4572,7 @@ fn build_search_results(
             section: "Playlists",
             title: playlist.name.clone(),
             detail: format!("{count} piste{}", if count == 1 { "" } else { "s" }),
-            action: SearchAction::OpenPlaylist(playlist.id.clone()),
+            action: SearchAction::PlayPlaylist(playlist.id.clone()),
         });
     }
     results
@@ -4854,6 +4869,7 @@ impl eframe::App for SolarSoundApp {
             context.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
             self.window_title = title;
         }
+        self.update_preview(context);
         if !self.video_fullscreen && !self.karaoke.open {
             self.capture_window_state(context);
         }
@@ -5279,6 +5295,7 @@ fn move_item<T>(items: &mut Vec<T>, from: usize, to: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::tracks::TrackMetadataLoader;
     use super::{
         add_paths_to_custom_playlist, append_paths_to_queue, available_playlist_paths,
         build_search_results, classify_media_file, collect_audio_files, create_custom_playlist,
@@ -5292,7 +5309,7 @@ mod tests {
         rename_playlist_folder, scan_library_index, set_custom_playlist_moods,
         set_playlist_folder_expanded, shuffled_indices, spawn_folder_scan, startup_resume_position,
         toggle_favorite, FolderScanEvent, FolderScanResult, LibraryIndexOutcome, LoopMode,
-        MediaKind, PlaybackOrder, SearchAction, TrackMetadataLoader,
+        MediaKind, PlaybackOrder, SearchAction,
     };
     use crate::ui::playback_state_label;
     use solarsound::domain::{CustomPlaylist, PlaylistLibrary, Track};
@@ -5376,7 +5393,7 @@ mod tests {
         assert!(blue_results.iter().any(|result| {
             result.section == "Playlists"
                 && result.title == "Blue Mix"
-                && result.action == SearchAction::OpenPlaylist("blue-mix".to_owned())
+                && result.action == SearchAction::PlayPlaylist("blue-mix".to_owned())
         }));
 
         let artist_results = build_search_results("comets", &tracks, &playlists, 8);
@@ -5551,9 +5568,12 @@ mod tests {
             .write_to(&mut encoded_cover, image::ImageFormat::Png)
             .unwrap();
         fs::write(folder.join("front-cover.png"), encoded_cover.get_ref()).unwrap();
-        let loader = TrackMetadataLoader::new().unwrap();
+        let loader = TrackMetadataLoader::new(None).unwrap();
 
         loader.request(path.clone()).unwrap();
+        // Les textes arrivent d'abord, la pochette ensuite.
+        let first = loader.events.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert!(first.result.unwrap().cover_pending);
         let event = loader.events.recv_timeout(Duration::from_secs(3)).unwrap();
 
         assert_eq!(event.path, path);

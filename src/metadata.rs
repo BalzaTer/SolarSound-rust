@@ -1,6 +1,9 @@
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, Cursor};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::time::SystemTime;
 
 use image::{ImageReader, Limits};
 use lofty::file::{AudioFile, TaggedFileExt};
@@ -121,6 +124,47 @@ fn parse_bpm(value: &str) -> Option<f64> {
     (bpm.is_finite() && bpm > 0.0).then_some(bpm)
 }
 
+/// Images d'un dossier : (nom en minuscules, chemin).
+type Images = Arc<Vec<(String, PathBuf)>>;
+
+/// Liste les images d'un dossier une seule fois tant qu'il ne change pas : sans
+/// cela, un dossier de 1 000 pistes serait parcouru 1 000 fois.
+fn folder_images(directory: &Path) -> io::Result<Images> {
+    static CACHE: LazyLock<Mutex<HashMap<PathBuf, (SystemTime, Images)>>> =
+        LazyLock::new(Mutex::default);
+    let modified = fs::metadata(directory)?.modified().ok();
+    let cache = || CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((since, images)) = cache().get(directory) {
+        if Some(*since) == modified {
+            return Ok(Arc::clone(images));
+        }
+    }
+
+    let mut images = Vec::new();
+    for entry in fs::read_dir(directory)? {
+        let entry = entry?;
+        let path = entry.path();
+        let extension = path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .map(str::to_ascii_lowercase);
+        if !extension
+            .as_deref()
+            .is_some_and(|extension| SIDECAR_IMAGE_EXTENSIONS.contains(&extension))
+            || !path.is_file()
+        {
+            continue;
+        }
+        let filename = entry.file_name().to_string_lossy().to_lowercase();
+        images.push((filename, path));
+    }
+    let images = Arc::new(images);
+    if let Some(modified) = modified {
+        cache().insert(directory.to_path_buf(), (modified, Arc::clone(&images)));
+    }
+    Ok(images)
+}
+
 fn read_sidecar_cover_art(audio_path: &Path) -> io::Result<Option<Vec<u8>>> {
     let directory = audio_path
         .parent()
@@ -133,30 +177,10 @@ fn read_sidecar_cover_art(audio_path: &Path) -> io::Result<Option<Vec<u8>>> {
         .to_lowercase();
     let mut candidates = Vec::new();
 
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let extension = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase);
-        if !extension
-            .as_deref()
-            .is_some_and(|extension| SIDECAR_IMAGE_EXTENSIONS.contains(&extension))
-        {
-            continue;
-        }
-        let filename = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .to_lowercase();
+    for (filename, path) in folder_images(directory)?.iter() {
         let preferred_name = COVER_NAME_HINTS.iter().any(|hint| filename.contains(hint));
         if preferred_name || (!base_name.is_empty() && filename.contains(&base_name)) {
-            candidates.push((preferred_name, filename, path));
+            candidates.push((preferred_name, filename.clone(), path.clone()));
         }
     }
 
